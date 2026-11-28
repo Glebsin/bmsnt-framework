@@ -28,6 +28,13 @@ pub trait TestCase {
         false
     }
 
+    /// Change signature for redraw skipping: `Some(hash)` — the scene only
+    /// changes when this value changes (the frame pipeline skips redraws
+    /// while it stays equal); `None` — dynamic scene, redraw every frame.
+    fn sig(&self, _input: &InputCore) -> Option<u64> {
+        None
+    }
+
     /// Draw one frame of the scene. `view` — game-view rect in design space,
     /// `s` — design->framebuffer scale, `res` — framebuffer size,
     /// `t` — seconds since app start, `input` — per-frame input state.

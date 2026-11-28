@@ -227,6 +227,20 @@ impl TestCase for KeyCombinationScreen {
         true
     }
 
+    /// The keyboard only changes when the set of held keys changes — hash it
+    /// so the frame pipeline can skip redraws while idle.
+    fn sig(&self, input: &InputCore) -> Option<u64> {
+        // FNV-1a over the held keys (press order included via timestamps)
+        let mut h = 0xcbf29ce484222325u64;
+        for (ts, sc) in input.held_keys() {
+            h ^= sc.0 as u64;
+            h = h.wrapping_mul(0x100000001b3);
+            h ^= ts;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        Some(h)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,

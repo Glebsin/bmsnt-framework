@@ -49,21 +49,10 @@ type UiSig = (
 );
 
 /// Run the test browser to completion. `Err` = fatal (logged by main).
+/// No NVML clock locking: it requires admin rights; the boost governor
+/// raises clocks under load on its own.
 pub unsafe fn run() -> Result<()> {
-    // lock the GPU clock to the driver max, same as vk5d (needs admin;
-    // failure is logged and non-fatal; reset on exit via Drop)
-    let nvml = match crate::platform::nvml::Nvml::init_and_lock_max() {
-        Ok(n) => {
-            crate::elog!("GPU: {} | clock locked at {} MHz", n.gpu_name, n.locked_mhz);
-            Some(n)
-        }
-        Err(e) => {
-            crate::elog!("NVML clock lock unavailable: {e}");
-            None
-        }
-    };
     let result = Game::new()?.run();
-    drop(nvml); // reset clocks on exit
     crate::elog!("exit: run complete");
     result
 }
@@ -87,6 +76,9 @@ struct Game {
     /// last state persisted to disk: (active scene, running); written on
     /// every change, not only at exit, so a hard kill also keeps it
     last_saved: Option<(usize, bool)>,
+    /// last scene change signature (see TestCase::sig); redraws are skipped
+    /// while it stays equal
+    last_scene_sig: Option<Option<u64>>,
     /// BMSNT_NOSPRITES read once at init (not per frame)
     no_sprites: bool,
     /// static (display name, folder) of the tests (sidebar grouping)
@@ -196,6 +188,7 @@ impl Game {
             // last state persisted to disk: (active scene, running); written
             // on every change, not only at exit, so a hard kill also keeps it
             last_saved: None,
+            last_scene_sig: None,
             no_sprites: std::env::var("BMSNT_NOSPRITES").is_ok(),
             screen_items,
             text_scratch: Vec::new(),
@@ -379,11 +372,26 @@ impl Game {
             }
 
             if scene_running {
-                if !ui_changed {
-                    // restore the cached UI layer (one section, full frame)
-                    self.sprites.begin();
-                    self.sprites.push_cached(&self.ui_snap, [0.0, 0.0, w, h])?;
-                }
+                // scene redraw gating: a static scene (sig -> Some(hash))
+                // redraws only when its hash changes or the UI layer was
+                // rebuilt; dynamic scenes (sig -> None) redraw every frame
+                let scene_changed = match scene_idx {
+                    Some(i) => match self.screens[i].sig(&self.input) {
+                        None => true,
+                        Some(sig) => {
+                            let changed = self.last_scene_sig != Some(Some(sig));
+                            self.last_scene_sig = Some(Some(sig));
+                            changed
+                        }
+                    },
+                    None => false,
+                };
+                if ui_changed || scene_changed {
+                    if !ui_changed {
+                        // restore the cached UI layer (one section, full frame)
+                        self.sprites.begin();
+                        self.sprites.push_cached(&self.ui_snap, [0.0, 0.0, w, h])?;
+                    }
                 if let Some(i) = scene_idx {
                     let full_area = self.screens[i].full_area();
                     let screen = self.screens[i].as_mut();
@@ -429,12 +437,16 @@ impl Game {
                         self.renderer.upload_verts(&combined);
                         self.text_scratch = combined;
                     }
+                    }
                 }
                 // per-frame scene data: the composed list is written to the
                 // acquired image's region below (after its fence wait), and
-                // every image's CB is re-recorded with it
-                for i in 0..self.swapchain.image_count() {
-                    self.renderer.mark_dirty(i);
+                // every image's CB is re-recorded with it — only when the
+                // scene actually changed (else the cached CBs stay valid)
+                if ui_changed || scene_changed {
+                    for i in 0..self.swapchain.image_count() {
+                        self.renderer.mark_dirty(i);
+                    }
                 }
             }
 
@@ -447,8 +459,16 @@ impl Game {
             // guarantees the CB is not pending for reset/record below.
             self.renderer
                 .ensure_image_idle(self.ctx.device(), img_idx_u)?;
-            self.renderer.write_image_verts(img_idx_u)?;
-            self.sprites.upload_region(img_idx_u)?;
+            // write the mapped regions ONLY when this image's CB is stale:
+            // a cached CB resubmits reads of the same region content —
+            // overwriting it with newer (smaller/different) instance data
+            // while the CB still draws the old set shows as striped garbage
+            // on the live swapchain (a screenshot is clean because it waits
+            // for device idle before the copy)
+            if self.renderer.is_dirty(img_idx_u) {
+                self.renderer.write_image_verts(img_idx_u)?;
+                self.sprites.upload_region(img_idx_u)?;
+            }
             let sprites_ref = if self.no_sprites {
                 None
             } else {
