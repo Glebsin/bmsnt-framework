@@ -84,6 +84,9 @@ struct Game {
     t_start: Instant,
     /// previous frame signature for idle-change detection
     last_sig: Option<UiSig>,
+    /// last state persisted to disk: (active scene, running); written on
+    /// every change, not only at exit, so a hard kill also keeps it
+    last_saved: Option<(usize, bool)>,
     /// BMSNT_NOSPRITES read once at init (not per frame)
     no_sprites: bool,
     /// static (display name, folder) of the tests (sidebar grouping)
@@ -190,6 +193,9 @@ impl Game {
             stats: FrameStats::new(sdl3_sys::everything::SDL_GetTicks()),
             t_start: Instant::now(),
             last_sig: None,
+            // last state persisted to disk: (active scene, running); written
+            // on every change, not only at exit, so a hard kill also keeps it
+            last_saved: None,
             no_sprites: std::env::var("BMSNT_NOSPRITES").is_ok(),
             screen_items,
             text_scratch: Vec::new(),
@@ -285,6 +291,24 @@ impl Game {
             // active scene (None = idle): computed AFTER clicks, a click may
             // clear the selection and stop the scene
             let scene_idx = self.active_scene();
+
+            // persist the open-scene state on every change (cheap: a small
+            // text file written only when it differs). The selected scene is
+            // saved even when idle — "last open" means selected, running or
+            // not.
+            let saved = self
+                .ui
+                .selected_test
+                .filter(|&i| i < self.screens.len())
+                .map(|i| (i, self.ui.running));
+            if saved != self.last_saved {
+                self.last_saved = saved;
+                let state = match self.last_saved {
+                    Some((i, run)) => format!("{} {}", i, run as u8),
+                    None => String::new(),
+                };
+                let _ = std::fs::write(state_path(), state);
+            }
             let scene_running = scene_idx.is_some();
 
             let sig: UiSig = (
@@ -491,11 +515,12 @@ impl Game {
         }
 
         // --- teardown ---
-        // persist the scene that was open at exit (index + running flag): its
-        // folder group starts expanded and the scene is restored on the next
-        // launch
-        let last_active = self.active_scene();
-        let state = match last_active {
+        // final sync of the persisted state (same data as the per-change save)
+        let state = match self
+            .ui
+            .selected_test
+            .filter(|&i| i < self.screens.len())
+        {
             Some(i) => format!("{} {}", i, self.ui.running as u8),
             None => String::new(),
         };
@@ -624,8 +649,22 @@ impl Game {
                 handled = true;
             }
         }
-        // clicks inside the game view never clear the selection
-        if !handled && !layout.game.hit(mx, my) {
+        // clicks inside the active scene's area never clear the selection;
+        // full-area scenes occupy the whole right side, not just the 16:9 view
+        let clear_area = match self
+            .ui
+            .selected_test
+            .filter(|&i| i < self.screens.len() && self.screens[i].full_area())
+        {
+            Some(_) => Rect::new(
+                SIDEBAR_W + ACTIONS_W,
+                TOP_BAR_H,
+                DESIGN_W - SIDEBAR_W - ACTIONS_W,
+                DESIGN_H - TOP_BAR_H,
+            ),
+            None => Rect::new(layout.game.x, layout.game.y, layout.game.w, layout.game.h),
+        };
+        if !handled && !clear_area.hit(mx, my) {
             self.ui.selected_test = None;
             self.ui.running = false;
         }
