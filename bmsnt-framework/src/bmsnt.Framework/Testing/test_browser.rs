@@ -142,13 +142,23 @@ impl Game {
             screens.iter().map(|t| (t.name(), t.folder())).collect();
 
         // groups start collapsed; only the folder of the scene that was open
-        // at the last clean exit is expanded (persisted next to the exe)
+        // at the last clean exit is expanded (persisted next to the exe),
+        // and the scene is restored in its last state (running or idle)
         let mut ui = UiState::from_env();
         if ui.selected_test.is_none() {
             if let Ok(s) = std::fs::read_to_string(state_path()) {
-                if let Ok(i) = s.trim().parse::<usize>() {
+                // format: "<scene index> <running: 0|1>"
+                let mut it = s.split_whitespace();
+                let idx = it.next().and_then(|x| x.parse::<usize>().ok());
+                let running = it
+                    .next()
+                    .and_then(|x| x.parse::<u8>().ok())
+                    .map(|v| v != 0)
+                    .unwrap_or(false);
+                if let Some(i) = idx {
                     if i < screens.len() {
                         ui.selected_test = Some(i);
+                        ui.running = running;
                     }
                 }
             }
@@ -481,10 +491,15 @@ impl Game {
         }
 
         // --- teardown ---
-        // persist the scene that was open at exit: its folder group starts
-        // expanded on the next launch
+        // persist the scene that was open at exit (index + running flag): its
+        // folder group starts expanded and the scene is restored on the next
+        // launch
         let last_active = self.active_scene();
-        let _ = std::fs::write(state_path(), last_active.map(|i| i.to_string()).unwrap_or_default());
+        let state = match last_active {
+            Some(i) => format!("{} {}", i, self.ui.running as u8),
+            None => String::new(),
+        };
+        let _ = std::fs::write(state_path(), state);
 
         // tolerant: the device may have been lost during the session
         crate::elog!("teardown: idle");
