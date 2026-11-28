@@ -54,6 +54,9 @@ pub struct Renderer {
     shot_extent: vk::Extent2D,
     shot_pending: bool,
     shot_ready: bool,
+    /// Tracy GPU timing (feature "profiling"); None = failed to initialize
+    #[cfg(feature = "profiling")]
+    gpu: Option<super::gpu_timing::GpuTiming>,
 }
 
 /// Bytes of one per-image vertex region.
@@ -294,6 +297,18 @@ impl Renderer {
         let (vbuf, vmem, vmap, vbuf_bytes) =
             unsafe { alloc_vertex_regions(device, &mem_props, region_count)? };
 
+        // Tracy GPU timing: one-time clock calibration (includes a single
+        // wait-idle BEFORE the frame loop); on failure it is logged and the
+        // frame pipeline runs without GPU spans
+        #[cfg(feature = "profiling")]
+        let gpu = match unsafe { super::gpu_timing::GpuTiming::new(ctx) } {
+            Ok(g) => Some(g),
+            Err(e) => {
+                crate::elog!("gpu timing disabled: {e}");
+                None
+            }
+        };
+
         Ok(Self {
             cmd_pool,
             pipeline,
@@ -319,6 +334,8 @@ impl Renderer {
             shot_extent: vk::Extent2D::default(),
             shot_pending: false,
             shot_ready: false,
+            #[cfg(feature = "profiling")]
+            gpu,
         })
     }
 
@@ -345,6 +362,17 @@ impl Renderer {
             .allocate_command_buffers(&cb_alloc)
             .map_err(|e| anyhow!("allocate cmds: {e:?}"))?;
         self.cb_dirty = vec![true; sc.image_count()];
+        // per-image GPU timing pools (feature "profiling")
+        #[cfg(feature = "profiling")]
+        {
+            let mem_props = ctx
+                .instance()
+                .get_physical_device_memory_properties(ctx.pdevice);
+            if let Some(g) = self.gpu.as_mut() {
+                g.create_image_timers(device, &mem_props, sc.image_count())
+                    .map_err(|e| anyhow!("gpu timers: {e}"))?;
+            }
+        }
         // per-image fences, created SIGNALED (an image's first record has no
         // previous submit to wait for)
         for old in self.img_fences.drain(..) {
@@ -561,6 +589,11 @@ impl Renderer {
             self.cmds.clear();
         }
         self.cb_dirty.clear();
+        // per-image GPU timing pools (feature "profiling")
+        #[cfg(feature = "profiling")]
+        if let Some(g) = self.gpu.as_mut() {
+            g.destroy_image_timers(device);
+        }
         for f in self.img_fences.drain(..) {
             device.destroy_fence(f, None);
         }
@@ -615,6 +648,56 @@ impl Renderer {
         if img_idx < self.cb_dirty.len() {
             self.cb_dirty[img_idx] = true;
         }
+    }
+
+    /// Tracy GPU timing: upload GPU spans for every image whose last CB
+    /// execution has completed (feature "profiling"). Called every frame
+    /// after the acquired image's fence was waited on — including cached-CB
+    /// frames (resubmit without re-record), otherwise static scenes lose GPU
+    /// spans.
+    ///
+    /// Global monotonic order: besides the acquired image (whose fence was
+    /// just waited), any OTHER image whose fence is signaled gets flushed
+    /// too — its CB is not executing, so its readback holds completed
+    /// results. After the sweep, everything still unread is from in-flight
+    /// executions, which are all LATER frames than every completed one
+    /// (single graphics queue, FIFO submissions). Therefore uploading the
+    /// pending queue sorted by GPU start time is globally monotonic across
+    /// all swapchain images, not just within one image's history. No CPU
+    /// waits: vkGetFenceStatus is a non-blocking poll.
+    pub unsafe fn gpu_flush(&mut self, device: &ash::Device, img_idx: usize) {
+        #[cfg(feature = "profiling")]
+        if let Some(g) = self.gpu.as_mut() {
+            // PHASE 1 — collect from every completed execution: the acquired
+            // image (fence just waited) plus every other image whose fence is
+            // signaled. NO uploads happen during the sweep.
+            g.collect(img_idx);
+            for (j, f) in self.img_fences.iter().enumerate() {
+                if j != img_idx && device.get_fence_status(*f) == Ok(true) {
+                    g.collect(j);
+                }
+            }
+            // PHASE 2 — one sort + upload of the merged queue, after the full
+            // sweep. All collected results are from completed executions;
+            // everything unread is in-flight and strictly later (single
+            // queue, FIFO submissions) — so the sorted upload is globally
+            // monotonic across all swapchain images.
+            g.process();
+        }
+        #[cfg(not(feature = "profiling"))]
+        let _ = (device, img_idx);
+    }
+
+    /// Assign the submit-sequence number to the image's CB execution (feature
+    /// "profiling"). MUST be called right after a successful queue_submit.
+    /// No-op when the feature is off.
+    pub fn gpu_mark_submit(&mut self, img_idx: usize) {
+        #[cfg(feature = "profiling")]
+        if let Some(g) = self.gpu.as_mut() {
+            g.mark_submit(img_idx);
+        }
+        #[cfg(not(feature = "profiling"))]
+        let _ = img_idx;
     }
 
     pub fn is_dirty(&self, img_idx: usize) -> bool {
@@ -731,6 +814,11 @@ impl Renderer {
         device
             .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
             .expect("begin cmd");
+        // GPU timing: reset queries + frame-start timestamp (feature "profiling")
+        #[cfg(feature = "profiling")]
+        if let Some(g) = self.gpu.as_mut() {
+            g.record_begin(device, cmd, img_idx);
+        }
 
         // image layout transitions: the swapchain image arrives in an
         // arbitrary (usually UNDEFINED) layout — transition to
@@ -792,7 +880,20 @@ impl Renderer {
         device.cmd_set_scissor(cmd, 0, &[self.scissor]);
         // sprites first (under the text)
         if let Some(sb) = sprites {
+            #[cfg(feature = "profiling")]
+            if let Some(g) = self.gpu.as_mut() {
+                g.record_sprites(device, cmd, img_idx, true);
+            }
             sb.draw(device, cmd, img_idx)?;
+            #[cfg(feature = "profiling")]
+            if let Some(g) = self.gpu.as_mut() {
+                g.record_sprites(device, cmd, img_idx, false);
+            }
+        }
+        // text zone: pipeline bind + draw
+        #[cfg(feature = "profiling")]
+        if let Some(g) = self.gpu.as_mut() {
+            g.record_text(device, cmd, img_idx, true);
         }
         device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
         device.cmd_set_viewport(cmd, 0, &[self.viewport]);
@@ -802,6 +903,10 @@ impl Renderer {
         device.cmd_bind_vertex_buffers(cmd, 0, &[self.vbuf], &[vert_off]);
         if !self.verts.is_empty() {
             device.cmd_draw(cmd, self.verts.len() as u32, 1, 0, 0);
+        }
+        #[cfg(feature = "profiling")]
+        if let Some(g) = self.gpu.as_mut() {
+            g.record_text(device, cmd, img_idx, false);
         }
         device.cmd_end_rendering(cmd);
         // transition to the present layout (images must be in
@@ -908,6 +1013,12 @@ impl Renderer {
                 &[],
                 &[to_present],
             );
+        }
+        // GPU timing: frame-end timestamp + copy results to the mapped buffer
+        // (feature "profiling")
+        #[cfg(feature = "profiling")]
+        if let Some(g) = self.gpu.as_mut() {
+            g.record_end(device, cmd, img_idx, sprites.is_some());
         }
         device.end_command_buffer(cmd).expect("end cmd");
         Ok(())

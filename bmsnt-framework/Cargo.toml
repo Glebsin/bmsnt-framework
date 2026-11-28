@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1"
+profiling = "1.0.18"
 ash = { package = "pixelforge-ash", version = "0.38.1" }
 sdl3-sys = { version = "0.7.3", default-features = false, features = [
     "build-from-source-static",
@@ -19,6 +20,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[features]
+# Tracy profiler integration (CPU zones + frame markers). The build without
+# this feature is bit-for-bit the same as before; with it, the Tracy GUI
+# (https://github.com/wolfpld/tracy) receives frame data over the local port.
+profiling = ["profiling/profile-with-tracy"]
 
 [build-dependencies]
 naga = { version = "30", features = ["wgsl-in", "spv-out"] }

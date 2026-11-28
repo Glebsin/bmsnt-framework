@@ -52,6 +52,9 @@ type UiSig = (
 /// No NVML clock locking: it requires admin rights; the boost governor
 /// raises clocks under load on its own.
 pub unsafe fn run() -> Result<()> {
+    // Tracy client (feature "profiling"); without the feature this is a no-op
+    #[cfg(feature = "profiling")]
+    let _tracy = profiling::tracy_client::Client::start();
     let result = Game::new()?.run();
     crate::elog!("exit: run complete");
     result
@@ -215,6 +218,7 @@ impl Game {
         let mut shot_done = false;
 
         'main: while running {
+            profiling::scope!("frame");
             if !self.poll_input()? {
                 break;
             }
@@ -325,6 +329,7 @@ impl Game {
                     if flip_lost { "FLIP LOST" } else { "FLIP OK" }
                 );
                 let t_ui0 = Instant::now();
+                profiling::scope!("ui-draw");
                 let scene_full = scene_idx
                     .map(|i| self.screens[i].full_area())
                     .unwrap_or(false);
@@ -410,6 +415,7 @@ impl Game {
                     };
                     let mut scene_text = Vec::new();
                     let t_sc0 = Instant::now();
+                    profiling::scope!("scene-draw");
                     screen.draw(
                         &mut self.sprites,
                         view,
@@ -459,6 +465,11 @@ impl Game {
             // guarantees the CB is not pending for reset/record below.
             self.renderer
                 .ensure_image_idle(self.ctx.device(), img_idx_u)?;
+            // upload the image's last CB-execution GPU timestamps to Tracy
+            // (feature "profiling") — EVERY frame, cached resubmits included,
+            // so static scenes keep a complete GPU track; the fence is
+            // already waited, the CB is not executing and not yet resubmitted
+            self.renderer.gpu_flush(self.ctx.device(), img_idx_u);
             // write the mapped regions ONLY when this image's CB is stale:
             // a cached CB resubmits reads of the same region content —
             // overwriting it with newer (smaller/different) instance data
@@ -532,6 +543,9 @@ impl Game {
                     running = false;
                 }
             }
+
+            // frame marker: delimits this frame in the Tracy capture
+            profiling::finish_frame!();
         }
 
         // --- teardown ---
@@ -572,6 +586,7 @@ impl Game {
     /// Drain the event queue once per frame. Returns false when the app
     /// should quit.
     fn poll_input(&mut self) -> Result<bool> {
+        profiling::scope!("sdl-poll");
         let t_ev0 = Instant::now();
         let ev = self.input.poll();
         self.stats.t_events += t_ev0.elapsed().as_nanos();
@@ -583,6 +598,7 @@ impl Game {
     /// NOT_READY retries are bounded: if no image arrives in ~100 ms, recreate
     /// the swapchain instead of spinning forever (the window stops pumping).
     unsafe fn acquire(&mut self, slot: usize, need_recreate: &mut bool) -> Result<u32> {
+        profiling::scope!("vk-acquire");
         let img_sem = self.frames.image_semaphore(slot);
         let mut img_idx = u32::MAX;
         let deadline = Instant::now() + std::time::Duration::from_millis(100);
@@ -700,6 +716,7 @@ impl Game {
         img_idx_u: usize,
         need_recreate: &mut bool,
     ) -> Result<()> {
+        profiling::scope!("vk-submit");
         self.frames.reset_for_submit(self.ctx.device(), slot)?;
         let t0 = Instant::now();
         let submit = vk::SubmitInfo {
@@ -716,6 +733,10 @@ impl Game {
             self.ctx
                 .device()
                 .queue_submit(self.ctx.queue, &[submit], self.frames.fence(slot));
+        if result.is_ok() {
+            // assign the GPU-timing submit sequence (feature "profiling")
+            self.renderer.gpu_mark_submit(img_idx_u);
+        }
         if let Err(vk::Result::ERROR_DEVICE_LOST) = result {
             // NVIDIA reports transient device lost during exclusive fullscreen
             // switches. Try the cheap path (swapchain recreation) first;
@@ -736,6 +757,7 @@ impl Game {
         // --- present ---
         let t0 = Instant::now();
         let img_idx = img_idx_u as u32;
+        profiling::scope!("vk-present");
         let present_result = self.swapchain.present(self.ctx.queue, img_idx, done_sem);
         self.stats.t_present += t0.elapsed().as_nanos();
         if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR) = present_result {
