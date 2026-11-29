@@ -47,9 +47,20 @@ impl GfxContext {
     pub unsafe fn new(hwnd: *mut c_void) -> Result<Self> {
         let entry = Entry::load().map_err(|e| anyhow!("vulkan loader: {e:?}"))?;
 
-        // BMSNT_VALIDATE=1 (or bmsnt-framework) enables the Khronos validation layer
-        // + debug utils; violations are logged via elog
-        let validate = std::env::var("VALIDATE").is_ok();
+        // BMSNT_VALIDATE=1/true (or legacy VALIDATE=1/true) enables the
+        // Khronos validation layer + debug utils; violations are logged via
+        // elog. Layer settings (syncval / best practices / GPU-AV) come from
+        // VK_LAYER_* env vars: VK_LAYER_VALIDATE_SYNC,
+        // VK_LAYER_VALIDATE_BEST_PRACTICES, VK_LAYER_GPUAV_ENABLE —
+        // see vvl/README-validation.md.
+        let validate = ["VALIDATE", "BMSNT_VALIDATE"]
+            .iter()
+            .any(|k| {
+                std::env::var(k).map(|v| {
+                    let v = v.trim().to_ascii_lowercase();
+                    v == "1" || v == "true"
+                }) == Ok(true)
+            });
         let mut debug_messenger: Option<(
             ash::ext::debug_utils::Instance,
             vk::DebugUtilsMessengerEXT,

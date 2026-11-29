@@ -882,12 +882,13 @@ impl Game {
         for s in self.slot_last_img.iter_mut() {
             *s = None;
         }
-        // fresh image fences start unsignaled and no CB is in flight
-        self.img_pending = vec![false; self.swapchain.image_count()];
         self.renderer.destroy_swapchain_objects(self.ctx.device());
         crate::elog!("rebuild: swapchain");
         self.swapchain.destroy(self.ctx.device());
         self.swapchain = Swapchain::new(&self.ctx)?;
+        // fresh image fences start unsignaled and no CB is in flight; size
+        // must follow the NEW swapchain's image count, not the old one
+        self.img_pending = vec![false; self.swapchain.image_count()];
         // capacity follows the ACTUAL returned image count; the device is
         // idle here, so the mapped buffers can be replaced safely
         self.sprites

@@ -845,7 +845,12 @@ impl Renderer {
         };
         device.cmd_pipeline_barrier(
             cmd,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
+            // src stage must chain with the acquire wait semaphore (which
+            // fires at COLOR_ATTACHMENT_OUTPUT): an execution dependency from
+            // the presentation engine's read of the acquired image into the
+            // layout-transition write. TOP_OF_PIPE here left the acquire read
+            // unsynchronized — VVL syncval: WRITE_AFTER_READ hazard.
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
             vk::DependencyFlags::empty(),
             &[],
