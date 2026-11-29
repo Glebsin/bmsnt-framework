@@ -66,6 +66,9 @@ struct Game {
     renderer: Renderer,
     sprites: SpriteBatcher,
     frames: FramesInFlight,
+    /// off-thread present (second queue + worker). None when the device
+    /// family offers a single queue or before/after a device rebuild.
+    present: Option<crate::graphics::vulkan::present_thread::PresentWorker>,
     /// last image submitted on each slot (slot -> img). The slot throttle
     /// waits THIS image's fence: it was the main submit's fence N frames ago,
     /// so signaling implies that submit completed and consumed the slot's
@@ -125,6 +128,16 @@ impl Game {
             sprites.instance_region_capacity(),
             swapchain.image_count()
         );
+        // off-thread present: second queue of the same family (if available).
+        // The worker gets raw handles + a copy of the swapchain fn table; it
+        // is shut down before any device/swapchain destruction (teardown).
+        // Opt-in (BMSNT_PRESENT_THREAD=1): measured NEGATIVE on the target
+        // machine (GTX 1660 SUPER, Win32 IMMEDIATE exclusive fullscreen) —
+        // the driver serializes present with submit internally, so the ~100 us
+        // present cost relocates into queue_submit (+45 us) instead of
+        // overlapping, and image recycling slips a frame (acquire NOT_READY
+        // spins). Default stays on-thread: 6.8k fps vs 5.6k fps off-thread.
+        let present = maybe_spawn_present_thread(&ctx);
         let frames = FramesInFlight::new(
             ctx.device(),
             crate::graphics::vulkan::frame_sync::frames_in_flight(),
@@ -193,6 +206,7 @@ impl Game {
             renderer,
             sprites,
             frames,
+            present,
             slot_last_img,
             img_pending: vec![false; image_count],
             input,
@@ -258,6 +272,21 @@ impl Game {
             }
 
             let mut need_recreate = false;
+            // off-thread present errors surface here, one frame late
+            if let Some(w) = self.present.as_ref() {
+                if let Some(r) = w.take_error() {
+                    match r {
+                        vk::Result::ERROR_OUT_OF_DATE_KHR => {
+                            need_recreate = true;
+                        }
+                        vk::Result::ERROR_DEVICE_LOST => {
+                            crate::elog!("present: device lost (fullscreen switch) — recreating");
+                            need_recreate = true;
+                        }
+                        other => return Err(anyhow!("present thread: {other:?}")),
+                    }
+                }
+            }
 
             let slot = self.frames.slot();
             let t0 = Instant::now();
@@ -563,6 +592,9 @@ impl Game {
             // screenshot requested this frame: fence already guarantees the copy
             // finished only after submit; wait for it and write the file
             if self.renderer.shot_ready() {
+                if let Some(w) = self.present.as_ref() {
+                    w.wait_idle();
+                }
                 self.ctx.device().device_wait_idle().context("wait shot")?;
                 let path = screenshot_path()?;
                 let path_str = path.to_string_lossy().into_owned();
@@ -583,6 +615,20 @@ impl Game {
                     shown_fps = fps;
                     fps_ms = ms;
                     flip_lost = self.stats.flip_lost;
+                    #[cfg(feature = "profiling")]
+                    {
+                        let [gf, gs, gt, n] =
+                            crate::graphics::vulkan::gpu_timing::gpu_stats_snapshot();
+                        if n > 0 {
+                            crate::elog!(
+                                "gpu avg us: frame {:.1} sprites {:.1} text {:.1} ({} frames)",
+                                gf as f64 / 1000.0 / n as f64,
+                                gs as f64 / 1000.0 / n as f64,
+                                gt as f64 / 1000.0 / n as f64,
+                                n
+                            );
+                        }
+                    }
                 } else {
                     self.stats.reset_window();
                     self.stats.window_start = now;
@@ -621,6 +667,13 @@ impl Game {
             None => String::new(),
         };
         let _ = std::fs::write(state_path(), state);
+
+        // the present thread must not outlive the device (it holds raw
+        // handles and a copy of the device function table): stop it first
+        if let Some(w) = self.present.take() {
+            w.wait_idle();
+            w.shutdown();
+        }
 
         // tolerant: the device may have been lost during the session
         crate::elog!("teardown: idle");
@@ -825,19 +878,28 @@ impl Game {
         self.stats.t_submit += t0.elapsed().as_nanos();
 
         // --- present ---
-        let t0 = Instant::now();
         let img_idx = img_idx_u as u32;
         #[cfg(feature = "profiling")]
         let _zone = tracy_client::span!("vk-present");
-        let present_result = self.swapchain.present(self.ctx.queue, img_idx, done_sem);
-        self.stats.t_present += t0.elapsed().as_nanos();
-        if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR) = present_result {
-            *need_recreate = true;
-        } else if let Err(vk::Result::ERROR_DEVICE_LOST) = present_result {
-            crate::elog!("present: device lost (fullscreen switch) — recreating");
-            *need_recreate = true;
-        } else if let Err(e) = present_result {
-            return Err(anyhow!("present: {e:?}"));
+        if let Some(w) = self.present.as_ref() {
+            // off-thread: enqueue and let the worker present on the second
+            // queue while the main thread moves to the next frame. Errors
+            // surface one frame later via take_error() in the frame loop.
+            let t0 = Instant::now();
+            w.enqueue(img_idx, done_sem, self.swapchain.handle());
+            self.stats.t_present += t0.elapsed().as_nanos();
+        } else {
+            let t0 = Instant::now();
+            let present_result = self.swapchain.present(self.ctx.queue, img_idx, done_sem);
+            self.stats.t_present += t0.elapsed().as_nanos();
+            if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR) = present_result {
+                *need_recreate = true;
+            } else if let Err(vk::Result::ERROR_DEVICE_LOST) = present_result {
+                crate::elog!("present: device lost (fullscreen switch) — recreating");
+                *need_recreate = true;
+            } else if let Err(e) = present_result {
+                return Err(anyhow!("present: {e:?}"));
+            }
         }
         Ok(())
     }
@@ -851,6 +913,11 @@ impl Game {
     /// If the device itself is lost (wait_idle fails), escalate to a full
     /// device-level rebuild.
     unsafe fn recreate(&mut self) -> Result<()> {
+        // all enqueued presents must have returned before the swapchain
+        // (and its done semaphores) are destroyed
+        if let Some(w) = self.present.as_ref() {
+            w.wait_idle();
+        }
         // a zero drawable (minimized) means no valid replacement extent
         // exists: defer the whole recreation instead of destroying the old
         // swapchain and creating an invalid 0x0 one
@@ -910,6 +977,12 @@ impl Game {
     /// Retries briefly — the lost state during a fullscreen switch can take
     /// a moment to clear.
     unsafe fn full_rebuild(&mut self) -> Result<()> {
+        // the device handle changes: the worker must be fully stopped before
+        // anything device-level is destroyed
+        if let Some(w) = self.present.take() {
+            w.wait_idle();
+            w.shutdown();
+        }
         crate::elog!("device lost — full rebuild");
         // best-effort destruction on a lost device
         crate::elog!("rebuild: renderer");
@@ -926,7 +999,11 @@ impl Game {
         self.swapchain.destroy(self.ctx.device());
         for attempt in 1..=10u32 {
             match self.rebuild_device_stack() {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    // new device: respawn the present worker with fresh handles
+                    self.present = maybe_spawn_present_thread(&self.ctx);
+                    return Ok(());
+                }
                 Err(e) if attempt < 10 => {
                     crate::elog!("rebuild attempt {attempt} failed: {e:#}; retrying");
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -973,6 +1050,35 @@ impl Game {
 /// first free number so files never overwrite each other.
 /// Path of the persisted UI state: the scene index that was open at the
 /// last clean exit (empty = idle).
+/// Value-based env flag: 1/true (case-insensitive) enables, anything
+/// else (including mere presence with value 0/false) disables.
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "1" || v == "true"
+        })
+        .unwrap_or(false)
+}
+
+/// Spawn the off-thread present worker if the flag says so AND the device
+/// offers a second queue. Called at boot and after a full device rebuild —
+/// the flag must be re-checked there too, so a session that started without
+/// the worker does not silently switch to the experimental mode.
+fn maybe_spawn_present_thread(
+    ctx: &crate::graphics::vulkan::device::GfxContext,
+) -> Option<crate::graphics::vulkan::present_thread::PresentWorker> {
+    if !env_flag("BMSNT_PRESENT_THREAD") {
+        return None;
+    }
+    ctx.present_queue().map(|q| {
+        crate::graphics::vulkan::present_thread::PresentWorker::spawn(
+            q,
+            ctx.swapchain_loader().fp().queue_present_khr,
+        )
+    })
+}
+
 fn state_path() -> std::path::PathBuf {
     let mut p = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("."));
     p.set_file_name("test_browser_state");

@@ -125,6 +125,27 @@ impl SeqState {
 }
 
 /// Tracy GPU context + per-image query pools + pending span queue.
+/// Aggregated GPU zone durations in ns, reset on read: [frame, sprites, text].
+/// Headless stats path: collect() adds each completed execution's zone spans
+/// (ticks scaled by timestamp_period); the frame loop logs the averages.
+static GPU_ZONE_NS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+static GPU_SAMPLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fetch-and-reset the accumulated GPU zone durations: returns
+/// [frame_ns, sprites_ns, text_ns, samples].
+pub fn gpu_stats_snapshot() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let f = GPU_ZONE_NS[0].swap(0, Relaxed);
+    let s = GPU_ZONE_NS[1].swap(0, Relaxed);
+    let tx = GPU_ZONE_NS[2].swap(0, Relaxed);
+    let n = GPU_SAMPLES.swap(0, Relaxed);
+    [f, s, tx, n]
+}
+
 pub struct GpuTiming {
     gpu_ctx: tracy_client::GpuContext,
     #[allow(dead_code)]
@@ -144,6 +165,14 @@ struct GpuTimer {
 }
 
 impl GpuTiming {
+    /// Accumulate one zone span into the headless stats (ticks -> ns).
+    fn acc_zone(&self, zone: usize, start: u64, end: u64) {
+        if end > start {
+            let ns = ((end - start) as f64 * self.period as f64) as u64;
+            GPU_ZONE_NS[zone].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// One-time setup: calibration (submit + wait idle, before the frame loop)
     /// and the Tracy GPU context. No per-image objects yet.
     pub unsafe fn new(ctx: &GfxContext) -> Result<Self> {
@@ -306,12 +335,16 @@ impl GpuTiming {
         let Some(t) = self.timers.get(img_idx) else { return };
         let q = std::slice::from_raw_parts(t.map as *const u64, TS_COUNT as usize);
         if zones[0] {
+            self.acc_zone(0, q[0], q[TS_TOTAL_END as usize]);
+            GPU_SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.seq.pending.push((0, q[0] as i64, q[TS_TOTAL_END as usize] as i64, seq));
         }
         if zones[1] {
+            self.acc_zone(1, q[TS_SPR_BEGIN as usize], q[TS_SPR_END as usize]);
             self.seq.pending.push((1, q[TS_SPR_BEGIN as usize] as i64, q[TS_SPR_END as usize] as i64, seq));
         }
         if zones[2] {
+            self.acc_zone(2, q[TS_TEXT_BEGIN as usize], q[TS_TEXT_END as usize]);
             self.seq.pending.push((2, q[TS_TEXT_BEGIN as usize] as i64, q[TS_TEXT_END as usize] as i64, seq));
         }
     }

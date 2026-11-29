@@ -17,6 +17,10 @@ pub struct GfxContext {
     device: ash::Device,
     pub queue_family: u32,
     pub queue: vk::Queue,
+    /// queues created in the frame family (1 = off-thread present impossible)
+    pub queue_count: u32,
+    /// second queue of the same family for the off-thread present
+    pub present_queue: Option<vk::Queue>,
     surface_instance: ash::khr::surface::Instance,
     swapchain_loader: ash::khr::swapchain::Device,
     /// debug messenger, destroyed with the instance (leaking it makes VVL
@@ -167,7 +171,7 @@ impl GfxContext {
         if devices.is_empty() {
             return Err(anyhow!("no physical devices"));
         }
-        let mut chosen: Option<(vk::PhysicalDevice, u32)> = None;
+        let mut chosen: Option<(vk::PhysicalDevice, u32, u32)> = None;
         for pd in &devices {
             let props = instance.get_physical_device_properties(*pd);
             let families = instance
@@ -190,7 +194,7 @@ impl GfxContext {
                         "device: {} (queue family {idx})",
                         CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy()
                     );
-                    chosen = Some((*pd, idx as u32));
+                    chosen = Some((*pd, idx as u32, qf.queue_count));
                     break;
                 }
             }
@@ -198,13 +202,15 @@ impl GfxContext {
                 break;
             }
         }
-        let (pdevice, qfi) =
+        let (pdevice, qfi, family_queue_count) =
             chosen.ok_or_else(|| anyhow!("no device with graphics+present queue"))?;
+        // two queues of the same family: main submit + off-thread present
+        let queue_count = family_queue_count.min(2);
 
-        let queue_priorities = [1.0f32];
+        let queue_priorities = [1.0f32, 1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo {
             queue_family_index: qfi,
-            queue_count: 1,
+            queue_count,
             p_queue_priorities: queue_priorities.as_ptr(),
             ..Default::default()
         };
@@ -227,6 +233,7 @@ impl GfxContext {
             .create_device(pdevice, &dev_info, None)
             .map_err(|e| anyhow!("create_device: {e:?}"))?;
         let queue = device.get_device_queue(qfi, 0);
+        let present_queue = (queue_count > 1).then(|| device.get_device_queue(qfi, 1));
         let swapchain_loader = ash::khr::swapchain::Device::load(&instance, &device);
 
         Ok(Self {
@@ -237,6 +244,8 @@ impl GfxContext {
             device,
             queue_family: qfi,
             queue,
+            queue_count,
+            present_queue,
             surface_instance,
             swapchain_loader,
             debug_messenger,
@@ -255,6 +264,11 @@ impl GfxContext {
         self.surface
     }
 
+    /// Second queue of the frame family (present thread), when available.
+    pub fn present_queue(&self) -> Option<vk::Queue> {
+        self.present_queue
+    }
+
     pub fn surface_instance(&self) -> &ash::khr::surface::Instance {
         &self.surface_instance
     }
@@ -271,8 +285,10 @@ impl GfxContext {
         crate::elog!("recreate_device: destroy old");
         self.device.destroy_device(None);
         crate::elog!("recreate_device: create new");
-        let device = Self::create_device_for(&self.instance, self.pdevice, self.queue_family)?;
+        let device = Self::create_device_for(&self.instance, self.pdevice, self.queue_family, self.queue_count)?;
         self.queue = device.get_device_queue(self.queue_family, 0);
+        self.present_queue = (self.queue_count > 1)
+            .then(|| device.get_device_queue(self.queue_family, 1));
         self.swapchain_loader = ash::khr::swapchain::Device::load(&self.instance, &device);
         self.device = device;
         crate::elog!("device recreated");
@@ -299,11 +315,12 @@ impl GfxContext {
         instance: &Instance,
         pdevice: vk::PhysicalDevice,
         qfi: u32,
+        queue_count: u32,
     ) -> Result<ash::Device> {
-        let queue_priorities = [1.0f32];
+        let queue_priorities = [1.0f32, 1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo {
             queue_family_index: qfi,
-            queue_count: 1,
+            queue_count,
             p_queue_priorities: queue_priorities.as_ptr(),
             ..Default::default()
         };
