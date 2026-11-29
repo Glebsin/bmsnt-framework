@@ -2,9 +2,10 @@
 //! buffer, pre-recorded command buffers (one per swapchain image).
 //!
 //! Ring buffer: a single allocation cut into FRAMES_IN_FLIGHT slots; slot s
-//! is read only by the CB of the frame submitted on slot s, and a slot is
-//! reused only after ensure_idle — so wait_all before vertex writes is not
-//! needed.
+//! is read only by the CB of the frame submitted on slot s, and that frame's
+//! submit is fenced (per-image fence) and waited before the slot's next use
+//! (slot_last_img ring in the caller), so no extra wait_all is needed before
+//! vertex writes.
 
 use anyhow::{anyhow, Result};
 use std::ffi::c_void;
@@ -638,9 +639,8 @@ impl Renderer {
         )
         .map_err(|e| anyhow!("write_image_verts(img {img_idx}): {e:#}"))?;
         let base = self.vmap.add(img_idx * MAX_VERTS);
-        for (n, v) in self.verts.iter().enumerate() {
-            ptr::copy_nonoverlapping(v, base.add(n), 1);
-        }
+        // one bulk copy instead of a per-vertex loop (Vertex is plain data)
+        ptr::copy_nonoverlapping(self.verts.as_ptr(), base, self.verts.len());
         Ok(())
     }
 
@@ -659,12 +659,16 @@ impl Renderer {
     /// Global monotonic order: besides the acquired image (whose fence was
     /// just waited), any OTHER image whose fence is signaled gets flushed
     /// too — its CB is not executing, so its readback holds completed
-    /// results. After the sweep, everything still unread is from in-flight
-    /// executions, which are all LATER frames than every completed one
-    /// (single graphics queue, FIFO submissions). Therefore uploading the
-    /// pending queue sorted by GPU start time is globally monotonic across
-    /// all swapchain images, not just within one image's history. No CPU
-    /// waits: vkGetFenceStatus is a non-blocking poll.
+    /// results. Fence readiness alone does NOT prove execution order (two
+    /// submissions to one queue may legally overlap); order comes from the
+    /// submit sequence instead: every successful queue_submit assigns a
+    /// globally increasing seq (gpu_mark_submit), and uploads are gated by
+    /// the smallest seq with UNREAD results, so nothing later can be
+    /// uploaded before everything earlier. Uploading the pending queue
+    /// sorted by (seq, GPU start) is therefore globally monotonic across
+    /// all swapchain images. No CPU waits: vkGetFenceStatus is a
+    /// non-blocking poll; the real ordering gate lives in
+    /// GpuTiming::process.
     pub unsafe fn gpu_flush(&mut self, device: &ash::Device, img_idx: usize) {
         #[cfg(feature = "profiling")]
         if let Some(g) = self.gpu.as_mut() {
@@ -679,9 +683,12 @@ impl Renderer {
             }
             // PHASE 2 — one sort + upload of the merged queue, after the full
             // sweep. All collected results are from completed executions;
-            // everything unread is in-flight and strictly later (single
-            // queue, FIFO submissions) — so the sorted upload is globally
-            // monotonic across all swapchain images.
+            // everything still unread is from in-flight executions whose
+            // fences have not signaled yet. Fence readiness does not order
+            // overlapping submissions, so ordering comes from the submit
+            // sequence: entries with seq >= S_min (smallest unread seq) stay
+            // queued in process(), and the (seq, GPU start) sort makes the
+            // uploaded prefix globally monotonic across all swapchain images.
             g.process();
         }
         #[cfg(not(feature = "profiling"))]
@@ -704,21 +711,14 @@ impl Renderer {
         self.cb_dirty[img_idx]
     }
 
-    /// Enqueue an empty submit signaling the image's fence: the fence fires
-    /// after ALL earlier queue work (this frame's real submit included) has
-    /// completed, so the next reset/record of this image's CB is safe.
-    pub unsafe fn signal_image_fence(
-        &self,
-        device: &ash::Device,
-        queue: vk::Queue,
-        img_idx: usize,
-    ) {
-        let f = self.img_fences[img_idx];
-        device.reset_fences(&[f]).expect("reset img fence");
-        let empty = vk::SubmitInfo::default();
-        device
-            .queue_submit(queue, &[empty], f)
-            .expect("submit img fence");
+    /// Fence that signals when this image's CB execution completes. Attach it
+    /// to the image's real queue_submit (the main frame submit) instead of a
+    /// separate empty submit: one submit fewer per frame, and the fence is
+    /// spec-correct — it fires only after THIS CB has fully completed (an
+    /// empty submit on the same queue has no ordering guarantee against the
+    /// real one and could signal while the CB is still executing).
+    pub fn image_fence(&self, img_idx: usize) -> vk::Fence {
+        self.img_fences[img_idx]
     }
 
     pub fn command_buffer(&self, img_idx: usize) -> &vk::CommandBuffer {

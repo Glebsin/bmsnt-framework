@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1"
-profiling = "1.0.18"
+tracy-client = { version = "0.19", optional = true, default-features = false, features = ["enable", "broadcast"] }
 ash = { package = "pixelforge-ash", version = "0.38.1" }
 sdl3-sys = { version = "0.7.3", default-features = false, features = [
     "build-from-source-static",
@@ -25,7 +25,9 @@ windows-sys = { version = "0.59", features = [
 # Tracy profiler integration (CPU zones + frame markers). The build without
 # this feature is bit-for-bit the same as before; with it, the Tracy GUI
 # (https://github.com/wolfpld/tracy) receives frame data over the local port.
-profiling = ["profiling/profile-with-tracy"]
+# Direct tracy-client (0.19 = Tracy v0.15.0 protocol): the `profiling` crate
+# pins tracy-client 0.18 (older protocol) and cannot be bumped from here.
+profiling = ["tracy-client"]
 
 [build-dependencies]
 naga = { version = "30", features = ["wgsl-in", "spv-out"] }

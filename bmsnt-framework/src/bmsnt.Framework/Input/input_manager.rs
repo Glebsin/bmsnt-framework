@@ -8,7 +8,7 @@
 //! - keyboard and mouse are event-driven (SDL_EVENT_KEY_DOWN / MOUSE_BUTTON_DOWN,
 //!   repeats ignored); gamepad buttons are events too (gbutton);
 //!   gamepad axes/triggers are polled once per frame (axes have no events);
-//! - SDL3 gives every event a nanosecond timestamp вЂ” edges keep it, so the
+//! - SDL3 gives every event a nanosecond timestamp — edges keep it, so the
 //!   engine can measure input-to-display latency;
 //! - no allocations or HashMap in the poll loop: state lives in flat arrays
 //!   indexed by scancode / button index.
@@ -247,7 +247,7 @@ impl InputCore {
     pub fn down(&self, a: ActionId) -> bool {
         self.bindings.down(a)
     }
-    /// Timestamp of the action's latest edge event (ns; 0 вЂ” no edge).
+    /// Timestamp of the action's latest edge event (ns; 0 — no edge).
     pub fn edge_ts_ns(&self, a: ActionId) -> u64 {
         self.bindings.edge_ts_ns(a)
     }

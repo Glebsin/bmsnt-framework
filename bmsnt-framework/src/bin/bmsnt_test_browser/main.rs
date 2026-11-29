@@ -24,6 +24,26 @@ fn main() -> Result<()> {
             bmsnt_framework::elog!("SetPriorityClass(HIGH_PRIORITY_CLASS) failed");
         }
     }
+    // optional main-thread core pinning (benchmarking aid, off by default):
+    // BMSNT_AFFINITY=<hex mask> pins the main thread, e.g. BMSNT_AFFINITY=FC
+    // = cores 2..7 — keeps it away from core 0 where dxgkrnl DPCs land.
+    if let Ok(mask) = std::env::var("BMSNT_AFFINITY") {
+        let mask = usize::from_str_radix(mask.trim().trim_start_matches("0x"), 16)
+            .unwrap_or(0);
+        if mask != 0 {
+            unsafe {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadAffinityMask,
+                };
+                let old = SetThreadAffinityMask(GetCurrentThread(), mask);
+                if old == 0 {
+                    bmsnt_framework::elog!("SetThreadAffinityMask({mask}) failed");
+                } else {
+                    bmsnt_framework::elog!("main thread affinity: {mask:#x} (was {old:#x})");
+                }
+            }
+        }
+    }
     // log fatal errors: GUI-subsystem has no console, an unlogged error
     // means a silent death with an empty-looking log
     unsafe {

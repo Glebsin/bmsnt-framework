@@ -11,6 +11,10 @@
 
 @group(0) @binding(0) var atlas: texture_2d<f32>;
 @group(0) @binding(1) var atlas_sampler: sampler;
+// per-image frame time (x = seconds since start); written once per frame
+// by the CPU for the acquired image only — animated instances (mode 2)
+// wobble purely on the GPU, the CPU never re-uploads their positions.
+@group(0) @binding(2) var<uniform> frame_time: vec2f;
 
 struct VsOut {
     @builtin(position) pos: vec4f,
@@ -35,7 +39,15 @@ fn vs_main(
         vec2f(0.0, 0.0), vec2f(1.0, 1.0), vec2f(0.0, 1.0),
     );
     let c = corners[vi];
-    let p = pos_size.xy + c * pos_size.zw;
+    var p = pos_size.xy + c * pos_size.zw;
+    // mode 2 (animated): GPU-side wobble from the seed in params.w; positions
+    // stay subpixel — no snapping — for smooth motion
+    if params.x > 1.5 {
+        let seed = params.w;
+        let wx = 10.0 * sin(frame_time.x * 2.0 + seed * 0.13);
+        let wy = 10.0 * sin(frame_time.x * 1.7 + seed * 0.17 + 1.5707964);
+        p = p + vec2f(wx, wy);
+    }
     let res = vec2f(params.y, params.z);
     let ndc = vec2f(p.x / res.x * 2.0 - 1.0, 1.0 - p.y / res.y * 2.0);
 

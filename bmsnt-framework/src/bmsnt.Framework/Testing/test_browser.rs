@@ -54,7 +54,7 @@ type UiSig = (
 pub unsafe fn run() -> Result<()> {
     // Tracy client (feature "profiling"); without the feature this is a no-op
     #[cfg(feature = "profiling")]
-    let _tracy = profiling::tracy_client::Client::start();
+    let _tracy = tracy_client::Client::start();
     let result = Game::new()?.run();
     crate::elog!("exit: run complete");
     result
@@ -66,6 +66,17 @@ struct Game {
     renderer: Renderer,
     sprites: SpriteBatcher,
     frames: FramesInFlight,
+    /// last image submitted on each slot (slot -> img). The slot throttle
+    /// waits THIS image's fence: it was the main submit's fence N frames ago,
+    /// so signaling implies that submit completed and consumed the slot's
+    /// acquire semaphore, which can therefore be re-signaled safely.
+    slot_last_img: Vec<Option<usize>>,
+    /// per-image in-flight flag: true from submit until the image's fence is
+    /// waited. Slots < swapchain images (BMSNT_FIF 4, 7 images) means one
+    /// image can be acquired again while its previous CB still executes —
+    /// the slot throttle no longer covers that, so every reuse of an image
+    /// waits THIS image's fence before its CB is touched or re-submitted.
+    img_pending: Vec<bool>,
     input: InputCore,
     act_quit: crate::input::ActionId,
     act_shot: crate::input::ActionId,
@@ -118,6 +129,7 @@ impl Game {
             ctx.device(),
             crate::graphics::vulkan::frame_sync::frames_in_flight(),
         );
+        let slot_last_img = vec![None; frames.slot_count()];
 
         let mut input = InputCore::new();
         let act_quit = input.map(
@@ -173,6 +185,7 @@ impl Game {
             swapchain.present_mode
         );
 
+        let image_count = swapchain.image_count();
         Ok(Self {
             // window declared last in the struct so it is dropped after ctx
             ctx,
@@ -180,6 +193,8 @@ impl Game {
             renderer,
             sprites,
             frames,
+            slot_last_img,
+            img_pending: vec![false; image_count],
             input,
             act_quit,
             act_shot,
@@ -218,7 +233,8 @@ impl Game {
         let mut shot_done = false;
 
         'main: while running {
-            profiling::scope!("frame");
+            #[cfg(feature = "profiling")]
+            let _zone = tracy_client::span!("frame");
             if !self.poll_input()? {
                 break;
             }
@@ -245,20 +261,29 @@ impl Game {
 
             let slot = self.frames.slot();
             let t0 = Instant::now();
-            // bounded fence wait: an unsignaled fence means the device is
-            // wedged — rebuild instead of hanging the window
+            // bounded fence wait: wait for the image fence of the frame that
+            // LAST used this slot (see slot_last_img) — an unsignaled
+            // fence means the device is wedged — rebuild instead of
+            // hanging the window
             let mut fence_ok = false;
             for _ in 0..4 {
-                match self
-                    .frames
-                    .try_ensure_idle(self.ctx.device(), slot, 250_000_000)
-                {
-                    Ok(true) => {
+                match self.slot_last_img[slot] {
+                    None => {
                         fence_ok = true;
                         break;
                     }
-                    Ok(false) => {}
-                    Err(e) => return Err(e),
+                    Some(img) => match self.ctx.device().wait_for_fences(
+                        &[self.renderer.image_fence(img)],
+                        true,
+                        250_000_000,
+                    ) {
+                        Ok(()) => {
+                            fence_ok = true;
+                            break;
+                        }
+                        Err(vk::Result::TIMEOUT) => {}
+                        Err(e) => return Err(e.into()),
+                    },
                 }
             }
             self.stats.t_wait += t0.elapsed().as_nanos();
@@ -267,14 +292,44 @@ impl Game {
                 self.full_rebuild()?;
                 continue 'main;
             }
-
             // --- acquire ---
             let img_idx = self.acquire(slot, &mut need_recreate)?;
+            if img_idx != u32::MAX {
+                self.slot_last_img[slot] = Some(img_idx as usize);
+                // per-image guard: with slots < images the same image can be
+                // re-acquired while its previous CB is still executing. Wait
+                // its own fence before anything touches this image again.
+                let img = img_idx as usize;
+                if self.img_pending.get(img).copied().unwrap_or(false) {
+                    let t1 = Instant::now();
+                    let mut img_ok = false;
+                    for _ in 0..4 {
+                        match self.ctx.device().wait_for_fences(
+                            &[self.renderer.image_fence(img)],
+                            true,
+                            250_000_000,
+                        ) {
+                            Ok(()) => {
+                                img_ok = true;
+                                break;
+                            }
+                            Err(vk::Result::TIMEOUT) => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    self.stats.t_wait += t1.elapsed().as_nanos();
+                    if !img_ok {
+                        crate::elog!("image fence did not signal in 1 s — full rebuild");
+                        self.full_rebuild()?;
+                        continue 'main;
+                    }
+                    self.img_pending[img] = false;
+                }
+            }
             if need_recreate {
                 self.recreate()?;
                 continue;
             }
-
             // --- draw: UI + the running test scene (skipped when idle and
             // nothing changed: sprite/text data and CBs stay valid) ---
             let (w, h) = self.framebuffer_size();
@@ -329,7 +384,8 @@ impl Game {
                     if flip_lost { "FLIP LOST" } else { "FLIP OK" }
                 );
                 let t_ui0 = Instant::now();
-                profiling::scope!("ui-draw");
+                #[cfg(feature = "profiling")]
+                let _zone = tracy_client::span!("ui-draw");
                 let scene_full = scene_idx
                     .map(|i| self.screens[i].full_area())
                     .unwrap_or(false);
@@ -415,7 +471,8 @@ impl Game {
                     };
                     let mut scene_text = Vec::new();
                     let t_sc0 = Instant::now();
-                    profiling::scope!("scene-draw");
+                    #[cfg(feature = "profiling")]
+                    let _zone = tracy_client::span!("scene-draw");
                     screen.draw(
                         &mut self.sprites,
                         view,
@@ -465,11 +522,16 @@ impl Game {
             // guarantees the CB is not pending for reset/record below.
             self.renderer
                 .ensure_image_idle(self.ctx.device(), img_idx_u)?;
+
             // upload the image's last CB-execution GPU timestamps to Tracy
             // (feature "profiling") — EVERY frame, cached resubmits included,
             // so static scenes keep a complete GPU track; the fence is
             // already waited, the CB is not executing and not yet resubmitted
             self.renderer.gpu_flush(self.ctx.device(), img_idx_u);
+            // drive GPU-animated sprites: write the frame time into this
+            // image's uniform region (16 B); animated scenes need no instance
+            // re-upload and no CB re-record, the cached CB picks this up
+            self.sprites.set_time(img_idx_u, self.t_start.elapsed().as_secs_f32());
             // write the mapped regions ONLY when this image's CB is stale:
             // a cached CB resubmits reads of the same region content —
             // overwriting it with newer (smaller/different) instance data
@@ -477,7 +539,7 @@ impl Game {
             // on the live swapchain (a screenshot is clean because it waits
             // for device idle before the copy)
             if self.renderer.is_dirty(img_idx_u) {
-                self.renderer.write_image_verts(img_idx_u)?;
+            self.renderer.write_image_verts(img_idx_u)?;
                 self.sprites.upload_region(img_idx_u)?;
             }
             let sprites_ref = if self.no_sprites {
@@ -492,7 +554,6 @@ impl Game {
                 self.stats.t_rec += t0.elapsed().as_nanos();
             }
             let done_sem = self.swapchain.done_sem(img_idx_u);
-
             self.submit(slot, done_sem, img_idx_u, &mut need_recreate)?;
             if need_recreate {
                 self.recreate()?;
@@ -545,7 +606,8 @@ impl Game {
             }
 
             // frame marker: delimits this frame in the Tracy capture
-            profiling::finish_frame!();
+            #[cfg(feature = "profiling")]
+            tracy_client::frame_mark();
         }
 
         // --- teardown ---
@@ -563,8 +625,6 @@ impl Game {
         // tolerant: the device may have been lost during the session
         crate::elog!("teardown: idle");
         let _ = self.ctx.device().device_wait_idle();
-        crate::elog!("teardown: on_idle");
-        self.frames.on_idle();
         crate::elog!("teardown: renderer");
         self.renderer.destroy(self.ctx.device());
         crate::elog!("teardown: sprites");
@@ -586,7 +646,8 @@ impl Game {
     /// Drain the event queue once per frame. Returns false when the app
     /// should quit.
     fn poll_input(&mut self) -> Result<bool> {
-        profiling::scope!("sdl-poll");
+        #[cfg(feature = "profiling")]
+        let _zone = tracy_client::span!("sdl-poll");
         let t_ev0 = Instant::now();
         let ev = self.input.poll();
         self.stats.t_events += t_ev0.elapsed().as_nanos();
@@ -598,7 +659,8 @@ impl Game {
     /// NOT_READY retries are bounded: if no image arrives in ~100 ms, recreate
     /// the swapchain instead of spinning forever (the window stops pumping).
     unsafe fn acquire(&mut self, slot: usize, need_recreate: &mut bool) -> Result<u32> {
-        profiling::scope!("vk-acquire");
+        #[cfg(feature = "profiling")]
+        let _zone = tracy_client::span!("vk-acquire");
         let img_sem = self.frames.image_semaphore(slot);
         let mut img_idx = u32::MAX;
         let deadline = Instant::now() + std::time::Duration::from_millis(100);
@@ -716,8 +778,17 @@ impl Game {
         img_idx_u: usize,
         need_recreate: &mut bool,
     ) -> Result<()> {
-        profiling::scope!("vk-submit");
-        self.frames.reset_for_submit(self.ctx.device(), slot)?;
+        #[cfg(feature = "profiling")]
+        let _zone = tracy_client::span!("vk-submit");
+        // slot fence is no longer the submit fence: the throttle
+        // above waits per-image fences, the main submit fences the image
+        // per-image CB guard fence: the image's fence was awaited this frame
+        // (ensure_image_idle, before gpu_flush), so it is signaled and can be
+        // reset safely; it now signals from THIS submit when the CB completes
+        self.ctx
+            .device()
+            .reset_fences(&[self.renderer.image_fence(img_idx_u)])
+            .context("reset img fence")?;
         let t0 = Instant::now();
         let submit = vk::SubmitInfo {
             wait_semaphore_count: 1,
@@ -732,10 +803,14 @@ impl Game {
         let result =
             self.ctx
                 .device()
-                .queue_submit(self.ctx.queue, &[submit], self.frames.fence(slot));
+                .queue_submit(self.ctx.queue, &[submit], self.renderer.image_fence(img_idx_u));
         if result.is_ok() {
             // assign the GPU-timing submit sequence (feature "profiling")
             self.renderer.gpu_mark_submit(img_idx_u);
+            // the image's CB is in flight until its fence signals again
+            if img_idx_u < self.img_pending.len() {
+                self.img_pending[img_idx_u] = true;
+            }
         }
         if let Err(vk::Result::ERROR_DEVICE_LOST) = result {
             // NVIDIA reports transient device lost during exclusive fullscreen
@@ -743,21 +818,17 @@ impl Game {
             // if vkDeviceWaitIdle also reports lost, recreate() escalates to
             // a full device-level rebuild.
             crate::elog!("submit: device lost (fullscreen switch) — recreating");
-            crate::elog!("submit: on_idle");
-            self.frames.on_idle(); // mark fences "logically signaled" before rebuild
             *need_recreate = true;
             return Ok(());
         }
         result.context("queue submit")?;
         self.stats.t_submit += t0.elapsed().as_nanos();
-        // fence for this image's CB: signals after this submit fully completes
-        self.renderer
-            .signal_image_fence(self.ctx.device(), self.ctx.queue, img_idx_u);
 
         // --- present ---
         let t0 = Instant::now();
         let img_idx = img_idx_u as u32;
-        profiling::scope!("vk-present");
+        #[cfg(feature = "profiling")]
+        let _zone = tracy_client::span!("vk-present");
         let present_result = self.swapchain.present(self.ctx.queue, img_idx, done_sem);
         self.stats.t_present += t0.elapsed().as_nanos();
         if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR) = present_result {
@@ -806,8 +877,13 @@ impl Game {
         // after a fullscreen switch the device may report lost — do not fail here
         crate::elog!("rebuild: idle");
         let _ = self.ctx.device().device_wait_idle();
-        crate::elog!("rebuild: on_idle");
-        self.frames.on_idle();
+        // image fences may be recreated with the swapchain objects —
+        // stale ring entries would wait on dead handles
+        for s in self.slot_last_img.iter_mut() {
+            *s = None;
+        }
+        // fresh image fences start unsignaled and no CB is in flight
+        self.img_pending = vec![false; self.swapchain.image_count()];
         self.renderer.destroy_swapchain_objects(self.ctx.device());
         crate::elog!("rebuild: swapchain");
         self.swapchain.destroy(self.ctx.device());
@@ -841,6 +917,10 @@ impl Game {
         self.sprites.destroy(self.ctx.device());
         crate::elog!("rebuild: frames");
         self.frames.destroy(self.ctx.device());
+        for s in self.slot_last_img.iter_mut() {
+            *s = None;
+        }
+        self.img_pending.clear();
         crate::elog!("rebuild: swapchain");
         self.swapchain.destroy(self.ctx.device());
         for attempt in 1..=10u32 {
@@ -882,6 +962,8 @@ impl Game {
         crate::elog!("rebuild_stack: sc objects");
         self.renderer
             .create_swapchain_objects(&self.ctx, &self.swapchain)?;
+        // fresh image fences start unsignaled and no CB is in flight
+        self.img_pending = vec![false; self.swapchain.image_count()];
         Ok(())
     }
 }

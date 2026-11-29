@@ -1,4 +1,8 @@
-//! stress scene: moving rounded sprites (target 1% low < 1 ms)
+/// stress scene: GPU-animated wobble sprites (target 1% low < 1 ms).
+/// Instances are built ONCE (base position + seed); the per-frame wobble is
+/// computed in the vertex shader from the per-image frame-time uniform, so
+/// the CPU does zero per-frame instance work: no 96 KB re-upload, no CB
+/// re-record, subpixel (unsnapped) motion for smooth movement.
 
 use crate::graphics::primitives::Rect;
 use crate::graphics::sprites::SpriteBatcher;
@@ -12,9 +16,9 @@ const STRESS_SPRITES: usize = 1200;
 const STRIDE: usize = 20;
 
 pub struct SpriteBatchScreen {
-    /// precomputed instance data (all static fields) for the current view;
-    /// per frame only x/y of each sprite are recomputed FROM base_pos (never
-    /// stored back — the grid base must stay fixed)
+    /// precomputed ANIMATED instance data (all static fields + seed) for the
+    /// current view; per frame nothing is recomputed: the wobble lives in the
+    /// vertex shader, driven by the frame-time uniform
     base: Option<(Vec<f32>, Vec<(f32, f32)>, f32, f32)>,
 }
 
@@ -53,9 +57,12 @@ impl SpriteBatchScreen {
                 0.5 + 0.5 * (fi * 0.013 + 2.0).sin(),
                 0.5 + 0.5 * (fi * 0.017 + 4.0).sin(),
             );
+            // animated instance: mode = 2 (params.x, index 16), seed = fi
+            // (params.w, index 19); the vertex shader adds the wobble from
+            // the frame-time uniform, positions stay at the grid base
             data.extend_from_slice(&[
                 bx, by, size, size, uv[0], uv[1], uv[2], uv[3], color.0, color.1, color.2, 1.0,
-                0.0, 0.0, 0.0, 0.0, 0.0, res.0, res.1, 0.0,
+                0.0, 0.0, 0.0, 0.0, 2.0, res.0, res.1, fi,
             ]);
         }
         self.base = Some((data, base_pos, view.w, view.h));
@@ -67,6 +74,16 @@ impl TestCase for SpriteBatchScreen {
         "Sprites"
     }
 
+    /// Static scene: the instance content changes only with the view (the
+    /// wobble is GPU-side, from the frame-time uniform), so a constant hash
+    /// tells the browser to skip redraws and keep the cached CBs.
+    fn sig(&self, _input: &InputCore) -> Option<u64> {
+        match &self.base {
+            Some((_, _, vw, vh)) => Some((vw.to_bits() as u64) << 32 | vh.to_bits() as u64),
+            None => Some(0),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
@@ -74,7 +91,7 @@ impl TestCase for SpriteBatchScreen {
         view: Rect,
         s: f32,
         res: (f32, f32),
-        t: f32,
+        _t: f32,
         _input: &InputCore,
         _text: &mut Vec<Vertex>,
     ) -> anyhow::Result<()> {
@@ -94,22 +111,14 @@ impl TestCase for SpriteBatchScreen {
         if needs_rebuild {
             self.rebuild_base(view, size, res);
         }
-        let (data, base_pos) = {
+        let (data, _base_pos) = {
             let b = self.base.as_mut().unwrap();
             (&mut b.0, &b.1)
         };
 
-        // per frame: only the position of each sprite (two sin/cos + snap),
-        // always computed from the fixed grid base — never accumulated
-        for i in 0..STRESS_SPRITES {
-            let fi = i as f32;
-            let o = i * STRIDE;
-            let x = base_pos[i].0 + 10.0 * (t * 2.0 + fi * 0.13).sin();
-            let y = base_pos[i].1 + 10.0 * (t * 1.7 + fi * 0.17).cos();
-            data[o] = snap(x);
-            data[o + 1] = snap(y);
-        }
-        // one batched section push instead of 1200 individual ones
+        // no per-frame CPU work: the instances already carry the grid base
+        // and the per-sprite seed; motion is driven by the frame-time
+        // uniform in the vertex shader (subpixel, no snapping)
         sprites.push_cached(data, [fb.0, fb.1, fb.2, fb.3])?;
         Ok(())
     }

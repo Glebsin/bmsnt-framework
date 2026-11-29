@@ -126,7 +126,7 @@ impl SeqState {
 
 /// Tracy GPU context + per-image query pools + pending span queue.
 pub struct GpuTiming {
-    gpu_ctx: profiling::tracy_client::GpuContext,
+    gpu_ctx: tracy_client::GpuContext,
     #[allow(dead_code)]
     period: f32,
     /// device resources per swapchain image
@@ -230,11 +230,11 @@ impl GpuTiming {
         device.free_memory(mem, None);
 
         // correlate the just-read GPU timestamp with the CPU clock
-        let gpu_ctx = profiling::tracy_client::Client::running()
+        let gpu_ctx = tracy_client::Client::running()
             .ok_or_else(|| anyhow!("gpu timing: tracy client not started"))?
             .new_gpu_context(
                 Some("vk-graphics"),
-                profiling::tracy_client::GpuContextType::Vulkan,
+                tracy_client::GpuContextType::Vulkan,
                 gpu_ts0,
                 period,
             )
