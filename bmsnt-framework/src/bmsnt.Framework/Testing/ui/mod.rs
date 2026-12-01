@@ -123,22 +123,22 @@ pub fn draw(
                 res,
             );
         } else {
-                let r = &row.rect;
-                let sel = ui.selected_test == row.test;
-                let hovered = r.hit(mx, my);
-                if sel || hovered {
-                    sprites.solid(
-                        r.x,
-                        r.y,
-                        r.w,
-                        r.h,
-                        if sel { COL_ROW_SEL } else { COL_ROW_HOVER },
-                        res,
-                    );
-                }
-                if sel {
-                    sprites.solid(r.x, r.y, 3.0, r.h, COL_ACCENT, res);
-                }
+            let r = &row.rect;
+            let sel = ui.selected_test == row.test;
+            let hovered = r.hit(mx, my);
+            if sel || hovered {
+                sprites.solid(
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    if sel { COL_ROW_SEL } else { COL_ROW_HOVER },
+                    res,
+                );
+            }
+            if sel {
+                sprites.solid(r.x, r.y, 3.0, r.h, COL_ACCENT, res);
+            }
         }
     }
 
@@ -228,40 +228,40 @@ pub fn draw(
     // sidebar: folder group headers (white on filled row, with -/+ indicator)
     // and test rows (grey, bright when selected)
     for row in &rows {
-            let r = &row.rect;
-            if let Some(folder) = row.folder {
-                verts.extend(build_text(
-                    folder,
-                    r.x + 14.0,
-                    r.y + 11.0,
-                    2.0,
-                    res.0,
-                    res.1,
-                    COL_TEXT,
-                ));
-                let expanded = ui.expanded_folders.contains(&folder);
-                verts.extend(build_text(
-                    if expanded { "-" } else { "+" },
-                    r.x + r.w - 24.0,
-                    r.y + 11.0,
-                    2.0,
-                    res.0,
-                    res.1,
-                    COL_TEXT_DIM,
-                ));
-            } else {
-                let i = row.test.unwrap_or(0);
-                let sel = ui.selected_test == row.test;
-                verts.extend(build_text(
-                    items[i].0,
-                    r.x + 14.0,
-                    r.y + 11.0,
-                    2.0,
-                    res.0,
-                    res.1,
-                    if sel { COL_TEXT } else { COL_TEXT_DIM },
-                ));
-            }
+        let r = &row.rect;
+        if let Some(folder) = row.folder {
+            verts.extend(build_text(
+                folder,
+                r.x + 14.0,
+                r.y + 11.0,
+                2.0,
+                res.0,
+                res.1,
+                COL_TEXT,
+            ));
+            let expanded = ui.expanded_folders.contains(&folder);
+            verts.extend(build_text(
+                if expanded { "-" } else { "+" },
+                r.x + r.w - 24.0,
+                r.y + 11.0,
+                2.0,
+                res.0,
+                res.1,
+                COL_TEXT_DIM,
+            ));
+        } else {
+            let i = row.test.unwrap_or(0);
+            let sel = ui.selected_test == row.test;
+            verts.extend(build_text(
+                items[i].0,
+                r.x + 14.0,
+                r.y + 11.0,
+                2.0,
+                res.0,
+                res.1,
+                if sel { COL_TEXT } else { COL_TEXT_DIM },
+            ));
+        }
     }
 
     // actions panel

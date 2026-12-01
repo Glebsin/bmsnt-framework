@@ -9,13 +9,13 @@
 
 #[path = "design_palette.rs"]
 pub mod design_palette;
-#[path = "scenes/mod.rs"]
+#[path = "Scenes/mod.rs"]
 pub mod scenes;
 #[path = "test_browser.rs"]
 pub mod test_browser;
 #[path = "test_scene.rs"]
 pub mod test_scene;
-#[path = "ui/mod.rs"]
+#[path = "Ui/mod.rs"]
 pub mod ui;
 
 /// Run the test browser to completion. `Err` = fatal (logged by main).

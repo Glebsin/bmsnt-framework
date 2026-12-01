@@ -13,7 +13,7 @@ use ash::vk;
 use crate::graphics::sprites::SpriteBatcher;
 use crate::graphics::vulkan::device::GfxContext;
 use crate::graphics::vulkan::frame_sync::FramesInFlight;
-use crate::graphics::vulkan::renderer::Renderer;
+use crate::graphics::vulkan::renderer::{FrameError, Renderer};
 use crate::graphics::vulkan::swapchain::{Acquire, Swapchain};
 use crate::input::{Binding, InputCore};
 use crate::platform::window::Window;
@@ -24,7 +24,7 @@ use crate::graphics::primitives::Rect;
 use crate::testing::design_palette::{ACTIONS_W, DESIGN_H, DESIGN_W, SIDEBAR_W, TOP_BAR_H};
 use crate::testing::scenes::{KeyCombinationScreen, SpriteBatchScreen};
 use crate::testing::test_scene::TestCase;
-use crate::testing::ui as ui;
+use crate::testing::ui;
 use crate::testing::ui::{Layout, UiState};
 
 const STATS_WINDOW_MS: u64 = 250;
@@ -60,15 +60,32 @@ pub unsafe fn run() -> Result<()> {
     result
 }
 
+/// Outcome of one acquire attempt on the frame path.
+enum Acquired {
+    Image(u32),
+    /// the swapchain is stale: recreate it
+    RecreateSwapchain,
+    /// the logical device is gone: rebuild it
+    RebuildDevice,
+}
+
+/// What the caller must do after a submit + present.
+///
+/// `RebuildDevice` exists because a present that reports `VK_ERROR_DEVICE_LOST`
+/// is a known state: waiting on the device again just to find out what we were
+/// already told would waste a `vkDeviceWaitIdle`.
+enum AfterSubmit {
+    None,
+    RecreateSwapchain,
+    RebuildDevice,
+}
+
 struct Game {
     ctx: GfxContext,
     swapchain: Swapchain,
     renderer: Renderer,
     sprites: SpriteBatcher,
     frames: FramesInFlight,
-    /// off-thread present (second queue + worker). None when the device
-    /// family offers a single queue or before/after a device rebuild.
-    present: Option<crate::graphics::vulkan::present_thread::PresentWorker>,
     /// last image submitted on each slot (slot -> img). The slot throttle
     /// waits THIS image's fence: it was the main submit's fence N frames ago,
     /// so signaling implies that submit completed and consumed the slot's
@@ -128,20 +145,10 @@ impl Game {
             sprites.instance_region_capacity(),
             swapchain.image_count()
         );
-        // off-thread present: second queue of the same family (if available).
-        // The worker gets raw handles + a copy of the swapchain fn table; it
-        // is shut down before any device/swapchain destruction (teardown).
-        // Opt-in (BMSNT_PRESENT_THREAD=1): measured NEGATIVE on the target
-        // machine (GTX 1660 SUPER, Win32 IMMEDIATE exclusive fullscreen) —
-        // the driver serializes present with submit internally, so the ~100 us
-        // present cost relocates into queue_submit (+45 us) instead of
-        // overlapping, and image recycling slips a frame (acquire NOT_READY
-        // spins). Default stays on-thread: 6.8k fps vs 5.6k fps off-thread.
-        let present = maybe_spawn_present_thread(&ctx);
         let frames = FramesInFlight::new(
             ctx.device(),
             crate::graphics::vulkan::frame_sync::frames_in_flight(),
-        );
+        )?;
         let slot_last_img = vec![None; frames.slot_count()];
 
         let mut input = InputCore::new();
@@ -206,7 +213,6 @@ impl Game {
             renderer,
             sprites,
             frames,
-            present,
             slot_last_img,
             img_pending: vec![false; image_count],
             input,
@@ -238,6 +244,8 @@ impl Game {
             .map(|s| s * 1000);
         let start_ticks = sdl3_sys::everything::SDL_GetTicks();
 
+        // a frame-path failure does not skip teardown: it is carried out of the
+        // loop, every resource is released in order, and then it is returned
         let mut running = true;
         let mut shown_fps: i64 = -1;
         let mut fps_ms: f64 = 0.0;
@@ -246,10 +254,26 @@ impl Game {
         let mut update_acc = 0.0f64;
         let mut shot_done = false;
 
+        // One exit path: a frame-path failure is carried out of the loop, so
+        // teardown always runs, and only then returned to the caller.
+        let mut fatal: Option<anyhow::Error> = None;
+        // macro_rules cannot reference an outer loop label, so this uses an
+        // unlabelled `break`: every use sits directly in the frame loop's body.
+        macro_rules! frame_try {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(e) => {
+                        fatal = Some(e.into());
+                        break;
+                    }
+                }
+            };
+        }
         'main: while running {
             #[cfg(feature = "profiling")]
             let _zone = tracy_client::span!("frame");
-            if !self.poll_input()? {
+            if !frame_try!(self.poll_input()) {
                 break;
             }
 
@@ -271,23 +295,6 @@ impl Game {
                 update_acc -= FIXED_DT;
             }
 
-            let mut need_recreate = false;
-            // off-thread present errors surface here, one frame late
-            if let Some(w) = self.present.as_ref() {
-                if let Some(r) = w.take_error() {
-                    match r {
-                        vk::Result::ERROR_OUT_OF_DATE_KHR => {
-                            need_recreate = true;
-                        }
-                        vk::Result::ERROR_DEVICE_LOST => {
-                            crate::elog!("present: device lost (fullscreen switch) — recreating");
-                            need_recreate = true;
-                        }
-                        other => return Err(anyhow!("present thread: {other:?}")),
-                    }
-                }
-            }
-
             let slot = self.frames.slot();
             let t0 = Instant::now();
             // bounded fence wait: wait for the image fence of the frame that
@@ -295,6 +302,10 @@ impl Game {
             // fence means the device is wedged — rebuild instead of
             // hanging the window
             let mut fence_ok = false;
+            // DEVICE_LOST from a fence wait is the same failure a fullscreen
+            // switch reports from submit/present: it must reach the rebuild
+            // path, not end the run
+            let mut fence_lost = false;
             for _ in 0..4 {
                 match self.slot_last_img[slot] {
                     None => {
@@ -311,19 +322,44 @@ impl Game {
                             break;
                         }
                         Err(vk::Result::TIMEOUT) => {}
-                        Err(e) => return Err(e.into()),
+                        Err(vk::Result::ERROR_DEVICE_LOST) => {
+                            fence_lost = true;
+                            break;
+                        }
+                        Err(e) => {
+                            fatal = Some(e.into());
+                            break 'main;
+                        }
                     },
                 }
             }
             self.stats.t_wait += t0.elapsed().as_nanos();
+            if fence_lost {
+                crate::elog!("frame fence: device lost \u{2014} full rebuild");
+                frame_try!(self.full_rebuild());
+                continue 'main;
+            }
             if !fence_ok {
                 crate::elog!("frame fence did not signal in 1 s — full rebuild");
-                self.full_rebuild()?;
+                frame_try!(self.full_rebuild());
                 continue 'main;
             }
             // --- acquire ---
-            let img_idx = self.acquire(slot, &mut need_recreate)?;
-            if img_idx != u32::MAX {
+            let img_idx = match frame_try!(self.acquire(slot)) {
+                Acquired::Image(idx) => idx,
+                Acquired::RecreateSwapchain => {
+                    if let Err(e) = self.recreate() {
+                        crate::elog!("swapchain recreation failed: {e:#} — full rebuild");
+                        frame_try!(self.full_rebuild());
+                    }
+                    continue;
+                }
+                Acquired::RebuildDevice => {
+                    frame_try!(self.full_rebuild());
+                    continue 'main;
+                }
+            };
+            {
                 self.slot_last_img[slot] = Some(img_idx as usize);
                 // per-image guard: with slots < images the same image can be
                 // re-acquired while its previous CB is still executing. Wait
@@ -332,6 +368,7 @@ impl Game {
                 if self.img_pending.get(img).copied().unwrap_or(false) {
                     let t1 = Instant::now();
                     let mut img_ok = false;
+                    let mut img_lost = false;
                     for _ in 0..4 {
                         match self.ctx.device().wait_for_fences(
                             &[self.renderer.image_fence(img)],
@@ -343,21 +380,29 @@ impl Game {
                                 break;
                             }
                             Err(vk::Result::TIMEOUT) => {}
-                            Err(e) => return Err(e.into()),
+                            Err(vk::Result::ERROR_DEVICE_LOST) => {
+                                img_lost = true;
+                                break;
+                            }
+                            Err(e) => {
+                                fatal = Some(e.into());
+                                break 'main;
+                            }
                         }
                     }
                     self.stats.t_wait += t1.elapsed().as_nanos();
+                    if img_lost {
+                        crate::elog!("image fence: device lost \u{2014} full rebuild");
+                        frame_try!(self.full_rebuild());
+                        continue 'main;
+                    }
                     if !img_ok {
                         crate::elog!("image fence did not signal in 1 s — full rebuild");
-                        self.full_rebuild()?;
+                        frame_try!(self.full_rebuild());
                         continue 'main;
                     }
                     self.img_pending[img] = false;
                 }
-            }
-            if need_recreate {
-                self.recreate()?;
-                continue;
             }
             // --- draw: UI + the running test scene (skipped when idle and
             // nothing changed: sprite/text data and CBs stay valid) ---
@@ -440,7 +485,8 @@ impl Game {
                 self.stats.t_ui += t_ui0.elapsed().as_nanos();
 
                 if verts.len() > MAX_VERTS {
-                    return Err(anyhow!("ui frame too long: {} verts", verts.len()));
+                    fatal = Some(anyhow!("ui frame too long: {} verts", verts.len()));
+                    break;
                 }
 
                 // cache the static UI layer (instances pushed so far share
@@ -480,55 +526,56 @@ impl Game {
                     if !ui_changed {
                         // restore the cached UI layer (one section, full frame)
                         self.sprites.begin();
-                        self.sprites.push_cached(&self.ui_snap, [0.0, 0.0, w, h])?;
+                        frame_try!(self.sprites.push_cached(&self.ui_snap, [0.0, 0.0, w, h]));
                     }
-                if let Some(i) = scene_idx {
-                    let full_area = self.screens[i].full_area();
-                    let screen = self.screens[i].as_mut();
-                    let t = self.t_start.elapsed().as_secs_f32();
-                    // full-area scenes render over the whole right side; the
-                    // rest stay inside the scissored 16:9 game view
-                    let view = if full_area {
-                        Rect::new(
-                            SIDEBAR_W + ACTIONS_W,
-                            TOP_BAR_H,
-                            DESIGN_W - SIDEBAR_W - ACTIONS_W,
-                            DESIGN_H - TOP_BAR_H,
-                        )
-                    } else {
-                        layout.game
-                    };
-                    let mut scene_text = Vec::new();
-                    let t_sc0 = Instant::now();
-                    #[cfg(feature = "profiling")]
-                    let _zone = tracy_client::span!("scene-draw");
-                    screen.draw(
-                        &mut self.sprites,
-                        view,
-                        s,
-                        (w, h),
-                        t,
-                        &self.input,
-                        &mut scene_text,
-                    )?;
-                    self.stats.t_scene += t_sc0.elapsed().as_nanos();
-                    // dynamic scene text joins the static UI text as one
-                    // layer; uploaded per frame (write_image_verts below
-                    // writes each image's region after its fence)
-                    if !scene_text.is_empty() {
-                        let mut combined = std::mem::take(&mut self.text_scratch);
-                        combined.clear();
-                        combined.extend_from_slice(&self.ui_verts);
-                        combined.extend_from_slice(&scene_text);
-                        if combined.len() > MAX_VERTS {
-                            return Err(anyhow!(
-                                "scene frame too long: {} text verts",
-                                combined.len()
-                            ));
+                    if let Some(i) = scene_idx {
+                        let full_area = self.screens[i].full_area();
+                        let screen = self.screens[i].as_mut();
+                        let t = self.t_start.elapsed().as_secs_f32();
+                        // full-area scenes render over the whole right side; the
+                        // rest stay inside the scissored 16:9 game view
+                        let view = if full_area {
+                            Rect::new(
+                                SIDEBAR_W + ACTIONS_W,
+                                TOP_BAR_H,
+                                DESIGN_W - SIDEBAR_W - ACTIONS_W,
+                                DESIGN_H - TOP_BAR_H,
+                            )
+                        } else {
+                            layout.game
+                        };
+                        let mut scene_text = Vec::new();
+                        let t_sc0 = Instant::now();
+                        #[cfg(feature = "profiling")]
+                        let _zone = tracy_client::span!("scene-draw");
+                        frame_try!(screen.draw(
+                            &mut self.sprites,
+                            view,
+                            s,
+                            (w, h),
+                            t,
+                            &self.input,
+                            &mut scene_text,
+                        ));
+                        self.stats.t_scene += t_sc0.elapsed().as_nanos();
+                        // dynamic scene text joins the static UI text as one
+                        // layer; uploaded per frame (write_image_verts below
+                        // writes each image's region after its fence)
+                        if !scene_text.is_empty() {
+                            let mut combined = std::mem::take(&mut self.text_scratch);
+                            combined.clear();
+                            combined.extend_from_slice(&self.ui_verts);
+                            combined.extend_from_slice(&scene_text);
+                            if combined.len() > MAX_VERTS {
+                                fatal = Some(anyhow!(
+                                    "scene frame too long: {} text verts",
+                                    combined.len()
+                                ));
+                                break;
+                            }
+                            self.renderer.upload_verts(&combined);
+                            self.text_scratch = combined;
                         }
-                        self.renderer.upload_verts(&combined);
-                        self.text_scratch = combined;
-                    }
                     }
                 }
                 // per-frame scene data: the composed list is written to the
@@ -549,8 +596,21 @@ impl Game {
             // its fence covers every submission that can read those regions
             // (cached resubmits from other frame slots included). It also
             // guarantees the CB is not pending for reset/record below.
-            self.renderer
-                .ensure_image_idle(self.ctx.device(), img_idx_u)?;
+            match self
+                .renderer
+                .ensure_image_idle(self.ctx.device(), img_idx_u)
+            {
+                Ok(()) => {}
+                Err(FrameError::DeviceLost) => {
+                    crate::elog!("image fence: device lost \u{2014} full rebuild");
+                    frame_try!(self.full_rebuild());
+                    continue 'main;
+                }
+                Err(e) => {
+                    fatal = Some(e.into());
+                    break 'main;
+                }
+            }
 
             // upload the image's last CB-execution GPU timestamps to Tracy
             // (feature "profiling") — EVERY frame, cached resubmits included,
@@ -560,7 +620,8 @@ impl Game {
             // drive GPU-animated sprites: write the frame time into this
             // image's uniform region (16 B); animated scenes need no instance
             // re-upload and no CB re-record, the cached CB picks this up
-            self.sprites.set_time(img_idx_u, self.t_start.elapsed().as_secs_f32());
+            self.sprites
+                .set_time(img_idx_u, self.t_start.elapsed().as_secs_f32());
             // write the mapped regions ONLY when this image's CB is stale:
             // a cached CB resubmits reads of the same region content —
             // overwriting it with newer (smaller/different) instance data
@@ -568,8 +629,8 @@ impl Game {
             // on the live swapchain (a screenshot is clean because it waits
             // for device idle before the copy)
             if self.renderer.is_dirty(img_idx_u) {
-            self.renderer.write_image_verts(img_idx_u)?;
-                self.sprites.upload_region(img_idx_u)?;
+                frame_try!(self.renderer.write_image_verts(img_idx_u));
+                frame_try!(self.sprites.upload_region(img_idx_u));
             }
             let sprites_ref = if self.no_sprites {
                 None
@@ -578,27 +639,57 @@ impl Game {
             };
             if self.renderer.is_dirty(img_idx_u) {
                 let t0 = Instant::now();
-                self.renderer
-                    .record_frame(self.ctx.device(), img_idx_u, sprites_ref)?;
+                let recorded =
+                    self.renderer
+                        .record_frame(self.ctx.device(), img_idx_u, sprites_ref);
                 self.stats.t_rec += t0.elapsed().as_nanos();
+                match recorded {
+                    Ok(()) => {}
+                    Err(FrameError::DeviceLost) => {
+                        crate::elog!("record: device lost \u{2014} full rebuild");
+                        frame_try!(self.full_rebuild());
+                        continue 'main;
+                    }
+                    Err(e) => {
+                        fatal = Some(e.into());
+                        break 'main;
+                    }
+                }
             }
             let done_sem = self.swapchain.done_sem(img_idx_u);
-            self.submit(slot, done_sem, img_idx_u, &mut need_recreate)?;
-            if need_recreate {
-                self.recreate()?;
-                continue;
+            match frame_try!(self.submit(slot, done_sem, img_idx_u)) {
+                AfterSubmit::None => {}
+                AfterSubmit::RecreateSwapchain => {
+                    if let Err(e) = self.recreate() {
+                        crate::elog!("swapchain recreation failed: {e:#} — full rebuild");
+                        frame_try!(self.full_rebuild());
+                    }
+                    continue;
+                }
+                AfterSubmit::RebuildDevice => {
+                    frame_try!(self.full_rebuild());
+                    continue 'main;
+                }
             }
 
             // screenshot requested this frame: fence already guarantees the copy
             // finished only after submit; wait for it and write the file
             if self.renderer.shot_ready() {
-                if let Some(w) = self.present.as_ref() {
-                    w.wait_idle();
+                // same policy as every other frame-path call: a lost device
+                // goes to the rebuild, not to a fatal exit
+                if let Err(e) = self.ctx.device().device_wait_idle() {
+                    if e == vk::Result::ERROR_DEVICE_LOST {
+                        crate::elog!("screenshot wait: device lost — full rebuild");
+                        frame_try!(self.full_rebuild());
+                        continue 'main;
+                    }
+                    crate::elog!("screenshot wait failed: {e:?}");
+                    fatal = Some(anyhow!("wait shot: {e:?}"));
+                    break;
                 }
-                self.ctx.device().device_wait_idle().context("wait shot")?;
-                let path = screenshot_path()?;
+                let path = frame_try!(screenshot_path());
                 let path_str = path.to_string_lossy().into_owned();
-                self.renderer.write_png(&path_str)?;
+                frame_try!(self.renderer.write_png(&path_str));
                 crate::elog!("screenshot saved: {}", path.display());
             }
 
@@ -658,26 +749,22 @@ impl Game {
 
         // --- teardown ---
         // final sync of the persisted state (same data as the per-change save)
-        let state = match self
-            .ui
-            .selected_test
-            .filter(|&i| i < self.screens.len())
-        {
+        let state = match self.ui.selected_test.filter(|&i| i < self.screens.len()) {
             Some(i) => format!("{} {}", i, self.ui.running as u8),
             None => String::new(),
         };
         let _ = std::fs::write(state_path(), state);
 
-        // the present thread must not outlive the device (it holds raw
-        // handles and a copy of the device function table): stop it first
-        if let Some(w) = self.present.take() {
-            w.wait_idle();
-            w.shutdown();
-        }
-
-        // tolerant: the device may have been lost during the session
+        // the single teardown decision: on anything but SUCCESS/DEVICE_LOST
+        // nothing device-level may be destroyed, the window included (its
+        // surface still references the HWND)
         crate::elog!("teardown: idle");
-        let _ = self.ctx.device().device_wait_idle();
+        if let Err(e) = self.ctx.confirm_idle() {
+            // nothing is destroyed and the process is about to exit: report it
+            // as a failed teardown (non-zero exit), not as a clean shutdown
+            crate::elog!("teardown: device not idle ({e:#}) — nothing destroyed, exiting");
+            return Err(e.context("teardown: device not idle"));
+        }
         crate::elog!("teardown: renderer");
         self.renderer.destroy(self.ctx.device());
         crate::elog!("teardown: sprites");
@@ -690,10 +777,14 @@ impl Game {
         self.input.close();
         crate::elog!("teardown: ctx");
         self.ctx.destroy();
+        // the surface is gone with the context: the HWND may be released
         crate::elog!("teardown: window");
         self.window.destroy();
         crate::elog!("teardown: done");
-        Ok(())
+        match fatal {
+            Some(e) => Err(e.context("frame loop")),
+            None => Ok(()),
+        }
     }
 
     /// Drain the event queue once per frame. Returns false when the app
@@ -707,15 +798,15 @@ impl Game {
         Ok(!(ev.quit || self.input.pressed(self.act_quit)))
     }
 
-    /// Acquire the next swapchain image. Sets `need_recreate` on OUT_OF_DATE
+    /// Acquire the next swapchain image. Reports what the caller must do on
+    /// OUT_OF_DATE / device loss.
     /// and on device-lost (fullscreen switch); returns u32::MAX in that case.
     /// NOT_READY retries are bounded: if no image arrives in ~100 ms, recreate
     /// the swapchain instead of spinning forever (the window stops pumping).
-    unsafe fn acquire(&mut self, slot: usize, need_recreate: &mut bool) -> Result<u32> {
+    unsafe fn acquire(&mut self, slot: usize) -> Result<Acquired> {
         #[cfg(feature = "profiling")]
         let _zone = tracy_client::span!("vk-acquire");
         let img_sem = self.frames.image_semaphore(slot);
-        let mut img_idx = u32::MAX;
         let deadline = Instant::now() + std::time::Duration::from_millis(100);
         loop {
             self.stats.acq_calls += 1;
@@ -723,8 +814,7 @@ impl Game {
             match self.swapchain.acquire(self.ctx.device(), img_sem)? {
                 Acquire::Image(idx) => {
                     self.stats.t_acq += t0.elapsed().as_nanos();
-                    img_idx = idx;
-                    break;
+                    return Ok(Acquired::Image(idx));
                 }
                 Acquire::NotReady => {
                     self.stats.acq_retries += 1;
@@ -733,24 +823,20 @@ impl Game {
                             "acquire: no image for 100 ms ({} retries) — recreating",
                             self.stats.acq_retries
                         );
-                        *need_recreate = true;
-                        break;
+                        return Ok(Acquired::RecreateSwapchain);
                     }
                 }
                 Acquire::OutOfDate => {
                     self.stats.t_acq += t0.elapsed().as_nanos();
-                    *need_recreate = true;
-                    break;
+                    return Ok(Acquired::RecreateSwapchain);
                 }
                 Acquire::DeviceLost => {
                     self.stats.t_acq += t0.elapsed().as_nanos();
-                    crate::elog!("acquire: device lost (fullscreen switch) — recreating");
-                    *need_recreate = true;
-                    break;
+                    crate::elog!("acquire: device lost (fullscreen switch) — full rebuild");
+                    return Ok(Acquired::RebuildDevice);
                 }
             }
         }
-        Ok(img_idx)
     }
 
     /// The scene currently active: selected, and either started with RUN or
@@ -829,8 +915,7 @@ impl Game {
         slot: usize,
         done_sem: vk::Semaphore,
         img_idx_u: usize,
-        need_recreate: &mut bool,
-    ) -> Result<()> {
+    ) -> Result<AfterSubmit> {
         #[cfg(feature = "profiling")]
         let _zone = tracy_client::span!("vk-submit");
         // slot fence is no longer the submit fence: the throttle
@@ -838,10 +923,18 @@ impl Game {
         // per-image CB guard fence: the image's fence was awaited this frame
         // (ensure_image_idle, before gpu_flush), so it is signaled and can be
         // reset safely; it now signals from THIS submit when the CB completes
-        self.ctx
+        match self
+            .ctx
             .device()
             .reset_fences(&[self.renderer.image_fence(img_idx_u)])
-            .context("reset img fence")?;
+        {
+            Ok(()) => {}
+            Err(vk::Result::ERROR_DEVICE_LOST) => {
+                crate::elog!("submit: device lost (reset fences) — full rebuild");
+                return Ok(AfterSubmit::RebuildDevice);
+            }
+            Err(e) => return Err(anyhow!("reset img fence: {e:?}")),
+        }
         let t0 = Instant::now();
         let submit = vk::SubmitInfo {
             wait_semaphore_count: 1,
@@ -853,10 +946,11 @@ impl Game {
             p_signal_semaphores: &done_sem,
             ..Default::default()
         };
-        let result =
-            self.ctx
-                .device()
-                .queue_submit(self.ctx.queue, &[submit], self.renderer.image_fence(img_idx_u));
+        let result = self.ctx.device().queue_submit(
+            self.ctx.queue,
+            &[submit],
+            self.renderer.image_fence(img_idx_u),
+        );
         if result.is_ok() {
             // assign the GPU-timing submit sequence (feature "profiling")
             self.renderer.gpu_mark_submit(img_idx_u);
@@ -866,13 +960,13 @@ impl Game {
             }
         }
         if let Err(vk::Result::ERROR_DEVICE_LOST) = result {
-            // NVIDIA reports transient device lost during exclusive fullscreen
-            // switches. Try the cheap path (swapchain recreation) first;
-            // if vkDeviceWaitIdle also reports lost, recreate() escalates to
-            // a full device-level rebuild.
-            crate::elog!("submit: device lost (fullscreen switch) — recreating");
-            *need_recreate = true;
-            return Ok(());
+            // VK_ERROR_DEVICE_LOST means the logical device is gone, whatever
+            // call reported it: one policy for every frame-path call, straight
+            // to the rebuild. (NVIDIA also reports it across exclusive
+            // fullscreen switches, where it is sometimes transient — a rebuild
+            // covers both cases.)
+            crate::elog!("submit: device lost (fullscreen switch) — full rebuild");
+            return Ok(AfterSubmit::RebuildDevice);
         }
         result.context("queue submit")?;
         self.stats.t_submit += t0.elapsed().as_nanos();
@@ -881,27 +975,23 @@ impl Game {
         let img_idx = img_idx_u as u32;
         #[cfg(feature = "profiling")]
         let _zone = tracy_client::span!("vk-present");
-        if let Some(w) = self.present.as_ref() {
-            // off-thread: enqueue and let the worker present on the second
-            // queue while the main thread moves to the next frame. Errors
-            // surface one frame later via take_error() in the frame loop.
-            let t0 = Instant::now();
-            w.enqueue(img_idx, done_sem, self.swapchain.handle());
-            self.stats.t_present += t0.elapsed().as_nanos();
-        } else {
-            let t0 = Instant::now();
-            let present_result = self.swapchain.present(self.ctx.queue, img_idx, done_sem);
-            self.stats.t_present += t0.elapsed().as_nanos();
-            if let Err(vk::Result::ERROR_OUT_OF_DATE_KHR) = present_result {
-                *need_recreate = true;
-            } else if let Err(vk::Result::ERROR_DEVICE_LOST) = present_result {
-                crate::elog!("present: device lost (fullscreen switch) — recreating");
-                *need_recreate = true;
-            } else if let Err(e) = present_result {
-                return Err(anyhow!("present: {e:?}"));
+        let t0 = Instant::now();
+        let present_result = self.swapchain.present(self.ctx.queue, img_idx, done_sem);
+        self.stats.t_present += t0.elapsed().as_nanos();
+        match present_result {
+            Ok(()) => Ok(AfterSubmit::None),
+            // presented, but the surface no longer matches the swapchain
+            Err(vk::Result::SUBOPTIMAL_KHR) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                Ok(AfterSubmit::RecreateSwapchain)
             }
+            // the device is gone: go straight to the rebuild instead of asking
+            // a dead device to confirm it is idle
+            Err(vk::Result::ERROR_DEVICE_LOST) => {
+                crate::elog!("present: device lost (fullscreen switch) — full rebuild");
+                Ok(AfterSubmit::RebuildDevice)
+            }
+            Err(e) => Err(anyhow!("present: {e:?}")),
         }
-        Ok(())
     }
 
     fn framebuffer_size(&self) -> (f32, f32) {
@@ -913,11 +1003,6 @@ impl Game {
     /// If the device itself is lost (wait_idle fails), escalate to a full
     /// device-level rebuild.
     unsafe fn recreate(&mut self) -> Result<()> {
-        // all enqueued presents must have returned before the swapchain
-        // (and its done semaphores) are destroyed
-        if let Some(w) = self.present.as_ref() {
-            w.wait_idle();
-        }
         // a zero drawable (minimized) means no valid replacement extent
         // exists: defer the whole recreation instead of destroying the old
         // swapchain and creating an invalid 0x0 one
@@ -941,9 +1026,10 @@ impl Game {
         if self.ctx.device().device_wait_idle().is_err() {
             return self.full_rebuild();
         }
-        // after a fullscreen switch the device may report lost — do not fail here
+        // same gate as teardown: swapchain objects may only go once the device
+        // is confirmed idle or lost
         crate::elog!("rebuild: idle");
-        let _ = self.ctx.device().device_wait_idle();
+        self.ctx.confirm_idle()?;
         // image fences may be recreated with the swapchain objects —
         // stale ring entries would wait on dead handles
         for s in self.slot_last_img.iter_mut() {
@@ -952,7 +1038,12 @@ impl Game {
         self.renderer.destroy_swapchain_objects(self.ctx.device());
         crate::elog!("rebuild: swapchain");
         self.swapchain.destroy(self.ctx.device());
-        self.swapchain = Swapchain::new(&self.ctx)?;
+        // the old swapchain is gone: leave an inert value behind, so a failed
+        // creation below cannot leave a destroyed handle in the field for the
+        // later teardown to destroy a second time
+        self.swapchain = Swapchain::null();
+        let new_swapchain = Swapchain::new(&self.ctx)?;
+        self.swapchain = new_swapchain;
         // fresh image fences start unsignaled and no CB is in flight; size
         // must follow the NEW swapchain's image count, not the old one
         self.img_pending = vec![false; self.swapchain.image_count()];
@@ -977,31 +1068,32 @@ impl Game {
     /// Retries briefly — the lost state during a fullscreen switch can take
     /// a moment to clear.
     unsafe fn full_rebuild(&mut self) -> Result<()> {
-        // the device handle changes: the worker must be fully stopped before
-        // anything device-level is destroyed
-        if let Some(w) = self.present.take() {
-            w.wait_idle();
-            w.shutdown();
-        }
         crate::elog!("device lost — full rebuild");
-        // best-effort destruction on a lost device
+        // same rule as teardown: children may only go once the device is
+        // confirmed idle or lost — a lost device counts as idle
+        self.ctx.confirm_idle()?;
         crate::elog!("rebuild: renderer");
         self.renderer.destroy(self.ctx.device());
         crate::elog!("rebuild: sprites");
         self.sprites.destroy(self.ctx.device());
         crate::elog!("rebuild: frames");
         self.frames.destroy(self.ctx.device());
+        crate::elog!("rebuild: swapchain");
+        self.swapchain.destroy(self.ctx.device());
+        // Every stack object is torn down now: replace them with inert values so
+        // `self` holds nothing that looks alive. Without this, a failed rebuild
+        // followed by teardown would destroy dead handles through the NEW device.
+        self.renderer = Renderer::empty();
+        self.sprites = SpriteBatcher::empty();
+        self.frames = FramesInFlight::empty();
+        self.swapchain = Swapchain::null();
         for s in self.slot_last_img.iter_mut() {
             *s = None;
         }
         self.img_pending.clear();
-        crate::elog!("rebuild: swapchain");
-        self.swapchain.destroy(self.ctx.device());
         for attempt in 1..=10u32 {
             match self.rebuild_device_stack() {
                 Ok(()) => {
-                    // new device: respawn the present worker with fresh handles
-                    self.present = maybe_spawn_present_thread(&self.ctx);
                     return Ok(());
                 }
                 Err(e) if attempt < 10 => {
@@ -1016,75 +1108,83 @@ impl Game {
 
     unsafe fn rebuild_device_stack(&mut self) -> Result<()> {
         crate::elog!("rebuild_stack: device");
+        // transactional: a failure keeps the current device usable
         self.ctx.recreate_device()?;
+        let device = self.ctx.device();
+        let fif = crate::graphics::vulkan::frame_sync::frames_in_flight();
+        let images = |sc: &Swapchain| sc.image_count();
+
+        // Build the whole stack before assigning anything. A failed attempt
+        // used to leave its half-built objects in `self`, and the next attempt
+        // then destroyed their device (VUID-vkDestroyDevice-device-05137).
         crate::elog!("rebuild_stack: frames");
-        self.frames = FramesInFlight::new(
-            self.ctx.device(),
-            crate::graphics::vulkan::frame_sync::frames_in_flight(),
-        );
+        let frames = FramesInFlight::new(device, fif)?;
         crate::elog!("rebuild_stack: sprites");
-        self.sprites = SpriteBatcher::new(
-            &self.ctx,
-            crate::graphics::vulkan::frame_sync::frames_in_flight(),
-        )?;
+        let mut sprites = match SpriteBatcher::new(&self.ctx, fif) {
+            Ok(s) => s,
+            Err(e) => {
+                frames.destroy(device);
+                return Err(e);
+            }
+        };
         crate::elog!("rebuild_stack: swapchain");
-        self.swapchain = Swapchain::new(&self.ctx)?;
+        let swapchain = match Swapchain::new(&self.ctx) {
+            Ok(s) => s,
+            Err(e) => {
+                sprites.destroy(device);
+                frames.destroy(device);
+                return Err(e);
+            }
+        };
         crate::elog!("rebuild_stack: renderer");
-        self.renderer = Renderer::new(&self.ctx, self.swapchain.image_count())?;
+        let mut renderer = match Renderer::new(&self.ctx, images(&swapchain)) {
+            Ok(r) => r,
+            Err(e) => {
+                swapchain.destroy(device);
+                sprites.destroy(device);
+                frames.destroy(device);
+                return Err(e);
+            }
+        };
         // capacity follows the actual image count (the FIF-sized start guess
         // may need to grow); device is fresh — no pending work on old buffers
-        self.sprites
-            .ensure_region_capacity(&self.ctx, self.swapchain.image_count())?;
-        self.renderer
-            .ensure_region_capacity(&self.ctx, self.swapchain.image_count())?;
-        crate::elog!("rebuild_stack: sc objects");
-        self.renderer
-            .create_swapchain_objects(&self.ctx, &self.swapchain)?;
+        crate::elog!("rebuild_stack: capacity");
+        let mut built = || -> Result<()> {
+            sprites.ensure_region_capacity(&self.ctx, images(&swapchain))?;
+            renderer.ensure_region_capacity(&self.ctx, images(&swapchain))?;
+            crate::elog!("rebuild_stack: sc objects");
+            renderer.create_swapchain_objects(&self.ctx, &swapchain)?;
+            Ok(())
+        };
+        if let Err(e) = built() {
+            renderer.destroy(device);
+            swapchain.destroy(device);
+            sprites.destroy(device);
+            frames.destroy(device);
+            return Err(e);
+        }
+
+        // the replacement is complete: commit it
+        self.frames = frames;
+        self.sprites = sprites;
+        self.swapchain = swapchain;
+        self.renderer = renderer;
         // fresh image fences start unsignaled and no CB is in flight
         self.img_pending = vec![false; self.swapchain.image_count()];
         Ok(())
     }
 }
 
-/// Screenshots go to `<exe dir>/Screenshots/bmsnt_test_browser_<n>.png`; `n` is the
-/// first free number so files never overwrite each other.
 /// Path of the persisted UI state: the scene index that was open at the
 /// last clean exit (empty = idle).
-/// Value-based env flag: 1/true (case-insensitive) enables, anything
-/// else (including mere presence with value 0/false) disables.
-fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .map(|v| {
-            let v = v.trim().to_ascii_lowercase();
-            v == "1" || v == "true"
-        })
-        .unwrap_or(false)
-}
-
-/// Spawn the off-thread present worker if the flag says so AND the device
-/// offers a second queue. Called at boot and after a full device rebuild —
-/// the flag must be re-checked there too, so a session that started without
-/// the worker does not silently switch to the experimental mode.
-fn maybe_spawn_present_thread(
-    ctx: &crate::graphics::vulkan::device::GfxContext,
-) -> Option<crate::graphics::vulkan::present_thread::PresentWorker> {
-    if !env_flag("BMSNT_PRESENT_THREAD") {
-        return None;
-    }
-    ctx.present_queue().map(|q| {
-        crate::graphics::vulkan::present_thread::PresentWorker::spawn(
-            q,
-            ctx.swapchain_loader().fp().queue_present_khr,
-        )
-    })
-}
-
 fn state_path() -> std::path::PathBuf {
     let mut p = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("."));
     p.set_file_name("test_browser_state");
     p
 }
 
+/// Screenshots go to `<exe dir>/Screenshots/bmsnt_test_browser_<n>.png`; `n` is
+/// the first free number so files never overwrite each other.
 fn screenshot_path() -> Result<std::path::PathBuf> {
     let exe = std::env::current_exe().context("current_exe")?;
     let dir = exe

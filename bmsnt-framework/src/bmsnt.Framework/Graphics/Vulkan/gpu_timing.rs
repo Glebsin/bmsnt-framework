@@ -21,7 +21,7 @@
 //! device objects and covered by unit tests (lifecycle of cached-CB
 //! re-executions included).
 
-use super::device::GfxContext;
+use super::device::{GfxContext, Retained};
 use anyhow::{anyhow, Result};
 use ash::vk;
 use std::time::Instant;
@@ -68,7 +68,13 @@ impl SeqState {
         Self {
             next_seq: 0,
             submit_seq: vec![0; image_count],
-            states: vec![ImageState { zones: [false; 3], unread: false }; image_count],
+            states: vec![
+                ImageState {
+                    zones: [false; 3],
+                    unread: false
+                };
+                image_count
+            ],
             pending: Vec::new(),
         }
     }
@@ -164,6 +170,68 @@ struct GpuTimer {
     map: *mut u8,
 }
 
+/// Destroy-on-drop guard for the one-shot calibration in `GpuTiming::new`.
+///
+/// Every early return there (failed query pool, buffer allocation, submit or
+/// calibration readback) must free what was already created: a disabled GPU
+/// timing leaves the app running, so leaked device objects would accumulate
+/// across device rebuilds.
+/// Free one per-image timer: query pool, mapped buffer, memory.
+unsafe fn destroy_timer(device: &ash::Device, t: GpuTimer) {
+    device.destroy_query_pool(t.pool, None);
+    device.unmap_memory(t.mem);
+    device.destroy_buffer(t.buf, None);
+    device.free_memory(t.mem, None);
+}
+
+struct CalibGuard<'a> {
+    device: &'a ash::Device,
+    pool: Option<vk::CommandPool>,
+    qpool: Option<vk::QueryPool>,
+    buf: Option<vk::Buffer>,
+    mem: Option<vk::DeviceMemory>,
+}
+
+impl CalibGuard<'_> {
+    /// Park every created object on the context instead of destroying it:
+    /// the device may still reference them, so they are released right before
+    /// the VkDevice. Nothing is destroyed here (all handles are taken, so the
+    /// `Drop` below finds nothing left).
+    fn park_all(mut self, ctx: &GfxContext) {
+        if let Some(mem) = self.mem.take() {
+            let buf = self.buf.take().unwrap_or(vk::Buffer::null());
+            ctx.retain(Retained::Buffer(buf, mem, true));
+        }
+        if let Some(q) = self.qpool.take() {
+            ctx.retain(Retained::QueryPool(q));
+        }
+        if let Some(p) = self.pool.take() {
+            ctx.retain(Retained::CommandPool(p));
+        }
+    }
+}
+
+impl Drop for CalibGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(m) = self.mem.take() {
+                self.device.unmap_memory(m);
+                if let Some(b) = self.buf.take() {
+                    self.device.destroy_buffer(b, None);
+                }
+                self.device.free_memory(m, None);
+            }
+            if let Some(q) = self.qpool.take() {
+                self.device.destroy_query_pool(q, None);
+            }
+            // destroys the pool's command buffers with it
+            if let Some(p) = self.pool.take() {
+                self.device.destroy_command_pool(p, None);
+            }
+        }
+    }
+}
+
 impl GpuTiming {
     /// Accumulate one zone span into the headless stats (ticks -> ns).
     fn acc_zone(&self, zone: usize, start: u64, end: u64) {
@@ -177,24 +245,32 @@ impl GpuTiming {
     /// and the Tracy GPU context. No per-image objects yet.
     pub unsafe fn new(ctx: &GfxContext) -> Result<Self> {
         let device = ctx.device();
-        let props = ctx
-            .instance()
-            .get_physical_device_properties(ctx.pdevice);
+        let props = ctx.instance().get_physical_device_properties(ctx.pdevice);
         let period = props.limits.timestamp_period;
         if props.limits.timestamp_compute_and_graphics == 0 {
             return Err(anyhow!("gpu timing: no timestamp support"));
         }
 
         // --- one-shot calibration: read the GPU clock once ---
-        let mem_props = ctx.instance().get_physical_device_memory_properties(ctx.pdevice);
+        let mem_props = ctx
+            .instance()
+            .get_physical_device_memory_properties(ctx.pdevice);
         let cp_info = vk::CommandPoolCreateInfo {
             flags: vk::CommandPoolCreateFlags::TRANSIENT,
             queue_family_index: ctx.queue_family,
             ..Default::default()
         };
+        let mut guard = CalibGuard {
+            device,
+            pool: None,
+            qpool: None,
+            buf: None,
+            mem: None,
+        };
         let pool = device
             .create_command_pool(&cp_info, None)
             .map_err(|e| anyhow!("gpu timing: calib cmd pool: {e:?}"))?;
+        guard.pool = Some(pool);
         let qp_info = vk::QueryPoolCreateInfo {
             query_type: vk::QueryType::TIMESTAMP,
             query_count: 1,
@@ -203,7 +279,10 @@ impl GpuTiming {
         let qpool = device
             .create_query_pool(&qp_info, None)
             .map_err(|e| anyhow!("gpu timing: calib query pool: {e:?}"))?;
+        guard.qpool = Some(qpool);
         let (buf, mem, map) = alloc_host(device, &mem_props, SLOT_BYTES)?;
+        guard.buf = Some(buf);
+        guard.mem = Some(mem);
         let cb = device
             .allocate_command_buffers(&vk::CommandBufferAllocateInfo {
                 command_pool: pool,
@@ -213,11 +292,14 @@ impl GpuTiming {
             })
             .map_err(|e| anyhow!("gpu timing: calib cb: {e:?}"))?[0];
         device
-            .begin_command_buffer(cb, &vk::CommandBufferBeginInfo {
-                flags: vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
-                ..Default::default()
-            })
-            .expect("begin calib cb");
+            .begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo {
+                    flags: vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| anyhow!("gpu timing: calib begin cb: {e:?}"))?;
         device.cmd_reset_query_pool(cb, qpool, 0, 1);
         device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, qpool, 0);
         device.cmd_copy_query_pool_results(
@@ -230,7 +312,9 @@ impl GpuTiming {
             SLOT_BYTES,
             vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
         );
-        device.end_command_buffer(cb).expect("end calib cb");
+        device
+            .end_command_buffer(cb)
+            .map_err(|e| anyhow!("gpu timing: calib end cb: {e:?}"))?;
         // the CB must actually be submitted — an empty SubmitInfo would
         // execute nothing and the readback would hold a stale/zero value
         let submit = vk::SubmitInfo {
@@ -241,22 +325,42 @@ impl GpuTiming {
         device
             .queue_submit(ctx.queue, &[submit], vk::Fence::null())
             .map_err(|e| anyhow!("gpu timing: calib submit: {e:?}"))?;
-        device.device_wait_idle().map_err(|e| anyhow!("gpu timing: calib idle: {e:?}"))?;
+        match device.device_wait_idle() {
+            Ok(()) => {}
+            // For any command that may return VK_ERROR_DEVICE_LOST, the spec
+            // treats that result as VK_SUCCESS when judging whether resources
+            // are still in use by the device — so freeing here is valid.
+            Err(vk::Result::ERROR_DEVICE_LOST) => {
+                return Err(anyhow!("gpu timing: calib idle: device lost"));
+            }
+            // Any other failure means the wait did NOT complete and the device
+            // is not lost: the submitted calibration commands may still refer
+            // to these objects, and vkDestroyBuffer's valid usage (VUID-vkDestroyBuffer-buffer-00922)
+            // requires all submitted commands to have completed first.
+            // Retain them deliberately instead of destroying objects in use;
+            // they are freed with the device.
+            Err(other) => {
+                crate::elog!(
+                    "gpu timing: calib idle: {other:?}; calibration objects parked for teardown"
+                );
+                // The wait did not complete and the device is not lost, so the
+                // submitted calibration commands may still reference these
+                // objects (VUID-vkDestroyBuffer-buffer-00922). Park them on the
+                // context: it destroys them right before the VkDevice, when
+                // nothing can use them any more.
+                guard.park_all(ctx);
+                return Err(anyhow!("gpu timing: calib idle: {other:?}"));
+            }
+        }
         let gpu_ts0_raw = *(map as *mut u64);
         if gpu_ts0_raw == 0 {
-            device.unmap_memory(mem);
-            device.destroy_buffer(buf, None);
-            device.free_memory(mem, None);
             return Err(anyhow!("gpu timing: calibration timestamp is zero"));
         }
         let gpu_ts0 = gpu_ts0_raw as i64;
 
-        device.free_command_buffers(pool, &[cb]);
-        device.destroy_command_pool(pool, None);
-        device.destroy_query_pool(qpool, None);
-        device.unmap_memory(mem);
-        device.destroy_buffer(buf, None);
-        device.free_memory(mem, None);
+        // calibration is read back and the device is idle: free the
+        // one-shot resources (command buffers go with their pool)
+        drop(guard);
 
         // correlate the just-read GPU timestamp with the CPU clock
         let gpu_ctx = tracy_client::Client::running()
@@ -280,40 +384,63 @@ impl GpuTiming {
     /// Per-image objects; called on swapchain creation and recreation.
     /// The query pool is created BEFORE the buffer: if either step fails,
     /// nothing partially created is left behind.
-    pub unsafe fn create_image_timers(&mut self, device: &ash::Device, mem_props: &vk::PhysicalDeviceMemoryProperties, image_count: usize) -> Result<()> {
-        self.destroy_image_timers(device);
-        // new swapchain generation: sequence restarts, pending results from
-        // the old generation (dead swapchain images) are dropped
-        self.seq.reset_generation(image_count);
+    pub unsafe fn create_image_timers(
+        &mut self,
+        device: &ash::Device,
+        mem_props: &vk::PhysicalDeviceMemoryProperties,
+        image_count: usize,
+    ) -> Result<()> {
+        // build the whole generation first: the old timers stay valid, so a
+        // failure halfway leaves the renderer with a complete set instead of
+        // fewer timers than images (record would index past the end)
+        let mut fresh: Vec<GpuTimer> = Vec::with_capacity(image_count);
         for _ in 0..image_count {
-            let pool = device
-                .create_query_pool(
-                    &vk::QueryPoolCreateInfo {
-                        query_type: vk::QueryType::TIMESTAMP,
-                        query_count: TS_COUNT,
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .map_err(|e| anyhow!("gpu timing: query pool: {e:?}"))?;
-            let (buf, mem, map) = match alloc_host(device, mem_props, TS_COUNT as vk::DeviceSize * SLOT_BYTES) {
-                Ok(b) => b,
+            let pool = match device.create_query_pool(
+                &vk::QueryPoolCreateInfo {
+                    query_type: vk::QueryType::TIMESTAMP,
+                    query_count: TS_COUNT,
+                    ..Default::default()
+                },
+                None,
+            ) {
+                Ok(p) => p,
                 Err(e) => {
-                    device.destroy_query_pool(pool, None);
-                    return Err(e);
+                    for t in fresh.drain(..) {
+                        destroy_timer(device, t);
+                    }
+                    return Err(anyhow!("gpu timing: query pool: {e:?}"));
                 }
             };
-            self.timers.push(GpuTimer { pool, buf, mem, map });
+            let (buf, mem, map) =
+                match alloc_host(device, mem_props, TS_COUNT as vk::DeviceSize * SLOT_BYTES) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        device.destroy_query_pool(pool, None);
+                        for t in fresh.drain(..) {
+                            destroy_timer(device, t);
+                        }
+                        return Err(e);
+                    }
+                };
+            fresh.push(GpuTimer {
+                pool,
+                buf,
+                mem,
+                map,
+            });
         }
+        // replacement complete: retire the old generation. New swapchain
+        // generation: the sequence restarts and results pending for the dead
+        // swapchain images are dropped.
+        self.destroy_image_timers(device);
+        self.seq.reset_generation(image_count);
+        self.timers = fresh;
         Ok(())
     }
 
     pub unsafe fn destroy_image_timers(&mut self, device: &ash::Device) {
         for t in self.timers.drain(..) {
-            device.destroy_query_pool(t.pool, None);
-            device.unmap_memory(t.mem);
-            device.destroy_buffer(t.buf, None);
-            device.free_memory(t.mem, None);
+            destroy_timer(device, t);
         }
     }
 
@@ -332,20 +459,34 @@ impl GpuTiming {
         let Some((seq, zones)) = self.seq.begin_collect(img_idx) else {
             return;
         };
-        let Some(t) = self.timers.get(img_idx) else { return };
+        let Some(t) = self.timers.get(img_idx) else {
+            return;
+        };
         let q = std::slice::from_raw_parts(t.map as *const u64, TS_COUNT as usize);
         if zones[0] {
             self.acc_zone(0, q[0], q[TS_TOTAL_END as usize]);
             GPU_SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.seq.pending.push((0, q[0] as i64, q[TS_TOTAL_END as usize] as i64, seq));
+            self.seq
+                .pending
+                .push((0, q[0] as i64, q[TS_TOTAL_END as usize] as i64, seq));
         }
         if zones[1] {
             self.acc_zone(1, q[TS_SPR_BEGIN as usize], q[TS_SPR_END as usize]);
-            self.seq.pending.push((1, q[TS_SPR_BEGIN as usize] as i64, q[TS_SPR_END as usize] as i64, seq));
+            self.seq.pending.push((
+                1,
+                q[TS_SPR_BEGIN as usize] as i64,
+                q[TS_SPR_END as usize] as i64,
+                seq,
+            ));
         }
         if zones[2] {
             self.acc_zone(2, q[TS_TEXT_BEGIN as usize], q[TS_TEXT_END as usize]);
-            self.seq.pending.push((2, q[TS_TEXT_BEGIN as usize] as i64, q[TS_TEXT_END as usize] as i64, seq));
+            self.seq.pending.push((
+                2,
+                q[TS_TEXT_BEGIN as usize] as i64,
+                q[TS_TEXT_END as usize] as i64,
+                seq,
+            ));
         }
     }
 
@@ -373,7 +514,12 @@ impl GpuTiming {
         let mut i = 0;
         while i < limit {
             let &(name, start, end, _) = &self.seq.pending[i];
-            match self.gpu_ctx.span_alloc(SPAN_NAMES[name as usize], "record_frame", "vulkan_renderer.rs", 709) {
+            match self.gpu_ctx.span_alloc(
+                SPAN_NAMES[name as usize],
+                "record_frame",
+                "renderer.rs",
+                709,
+            ) {
                 Ok(mut span) => {
                     span.end_zone();
                     span.upload_timestamp_start(start);
@@ -388,15 +534,31 @@ impl GpuTiming {
     }
 
     /// Record into a freshly begun CB: reset queries, frame-start timestamp.
-    pub unsafe fn record_begin(&mut self, device: &ash::Device, cmd: vk::CommandBuffer, img_idx: usize) {
+    pub unsafe fn record_begin(
+        &mut self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        img_idx: usize,
+    ) {
         if let Some(t) = self.timers.get(img_idx) {
             device.cmd_reset_query_pool(cmd, t.pool, 0, TS_COUNT);
-            device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, t.pool, TS_TOTAL_BEGIN);
+            device.cmd_write_timestamp(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                t.pool,
+                TS_TOTAL_BEGIN,
+            );
         }
     }
 
     /// Sprites zone markers.
-    pub unsafe fn record_sprites(&mut self, device: &ash::Device, cmd: vk::CommandBuffer, img_idx: usize, begin: bool) {
+    pub unsafe fn record_sprites(
+        &mut self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        img_idx: usize,
+        begin: bool,
+    ) {
         if let Some(t) = self.timers.get(img_idx) {
             let (q, stage) = if begin {
                 (TS_SPR_BEGIN, vk::PipelineStageFlags::TOP_OF_PIPE)
@@ -408,7 +570,13 @@ impl GpuTiming {
     }
 
     /// Text zone markers.
-    pub unsafe fn record_text(&mut self, device: &ash::Device, cmd: vk::CommandBuffer, img_idx: usize, begin: bool) {
+    pub unsafe fn record_text(
+        &mut self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        img_idx: usize,
+        begin: bool,
+    ) {
         if let Some(t) = self.timers.get(img_idx) {
             let (q, stage) = if begin {
                 (TS_TEXT_BEGIN, vk::PipelineStageFlags::TOP_OF_PIPE)
@@ -422,9 +590,22 @@ impl GpuTiming {
     /// End-of-CB: frame-end timestamp + copy results to the mapped buffer
     /// (WAIT inside the same CB — no CPU-side sync). `sprites` — whether the
     /// sprites zone was actually recorded this execution.
-    pub unsafe fn record_end(&mut self, device: &ash::Device, cmd: vk::CommandBuffer, img_idx: usize, sprites: bool) {
-        let Some(t) = self.timers.get_mut(img_idx) else { return };
-        device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, t.pool, TS_TOTAL_END);
+    pub unsafe fn record_end(
+        &mut self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        img_idx: usize,
+        sprites: bool,
+    ) {
+        let Some(t) = self.timers.get_mut(img_idx) else {
+            return;
+        };
+        device.cmd_write_timestamp(
+            cmd,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            t.pool,
+            TS_TOTAL_END,
+        );
         device.cmd_copy_query_pool_results(
             cmd,
             t.pool,
@@ -450,12 +631,19 @@ fn s_min_of(unread_seqs: impl Iterator<Item = u64>) -> u64 {
 /// Caller must have sorted pending by (seq, start) — entries past the first
 /// seq >= s_min (and everything after it) must stay queued.
 fn uploadable_len(pending: &[(u8, i64, i64, u64)], s_min: u64) -> usize {
-    pending.iter().take_while(|&&(_, _, _, seq)| seq < s_min).count()
+    pending
+        .iter()
+        .take_while(|&&(_, _, _, seq)| seq < s_min)
+        .count()
 }
 
 /// HOST_VISIBLE|HOST_COHERENT buffer of `size` bytes, persistently mapped.
 /// On failure every partially created resource is destroyed before returning.
-unsafe fn alloc_host(device: &ash::Device, mem_props: &vk::PhysicalDeviceMemoryProperties, size: vk::DeviceSize) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
+unsafe fn alloc_host(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    size: vk::DeviceSize,
+) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
     let buf = device
         .create_buffer(
             &vk::BufferCreateInfo {
@@ -474,7 +662,9 @@ unsafe fn alloc_host(device: &ash::Device, mem_props: &vk::PhysicalDeviceMemoryP
     let Some(mem_type) = (0..mem_props.memory_type_count).find_map(|i| {
         let t = mem_props.memory_types[i as usize];
         (req.memory_type_bits & (1 << i) != 0
-            && t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT))
+            && t.property_flags.contains(
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ))
         .then_some(i)
     }) else {
         destroy_buf(device, buf);
@@ -599,11 +789,11 @@ mod tests {
         s.mark_submit(0); // seq 0 -> img0
         s.mark_submit(1); // seq 1 -> img1
         assert!(collected(&mut s, 0).is_some()); // img0 collected, img1 unread
-        // img1 (seq 1) unread: watermark 1 — nothing newer may upload
+                                                 // img1 (seq 1) unread: watermark 1 — nothing newer may upload
         assert_eq!(s.s_min(), 1);
 
         s.mark_submit(0); // img0 resubmitted (seq 2), now unread again
-        // both unread: watermark = min(2, 1) = 1
+                          // both unread: watermark = min(2, 1) = 1
         assert_eq!(s.s_min(), 1);
         assert!(collected(&mut s, 1).is_some());
         // img1 collected; only img0 (seq 2) unread: watermark 2
@@ -639,7 +829,11 @@ mod tests {
         s.mark_submit(1);
         let (seq, z) = collected(&mut s, 1).expect("new generation collectable");
         assert_eq!(seq, 0);
-        assert_eq!(z, [false, false, false], "masks cleared with the generation");
+        assert_eq!(
+            z,
+            [false, false, false],
+            "masks cleared with the generation"
+        );
     }
 
     #[test]

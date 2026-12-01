@@ -7,6 +7,8 @@
 //! submit on the same slot may still be pending on it — the ring wait
 //! guarantees that.
 
+use anyhow::{anyhow, Result};
+
 use ash::vk;
 
 /// frames in flight (and ring buffer slots)
@@ -36,16 +38,29 @@ pub struct FramesInFlight {
 }
 
 impl FramesInFlight {
-    pub unsafe fn new(device: &ash::Device, count: usize) -> Self {
+    pub unsafe fn new(device: &ash::Device, count: usize) -> Result<Self> {
         let mut img_sems = Vec::with_capacity(count);
         for _ in 0..count {
-            img_sems.push(
-                device
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-                    .expect("img sem"),
-            );
+            match device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) {
+                Ok(s) => img_sems.push(s),
+                Err(e) => {
+                    // partial: release the semaphores this call already made
+                    for s in img_sems.drain(..) {
+                        device.destroy_semaphore(s, None);
+                    }
+                    return Err(anyhow!("img sem: {e:?}"));
+                }
+            }
         }
-        Self { img_sems, index: 0 }
+        Ok(Self { img_sems, index: 0 })
+    }
+
+    /// Inert value: no semaphores, so `destroy()` does nothing.
+    pub fn empty() -> Self {
+        Self {
+            img_sems: Vec::new(),
+            index: 0,
+        }
     }
 
     pub fn slot(&self) -> usize {

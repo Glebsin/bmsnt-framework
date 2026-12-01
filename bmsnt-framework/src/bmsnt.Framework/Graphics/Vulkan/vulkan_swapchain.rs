@@ -79,12 +79,21 @@ impl Swapchain {
             return Err(anyhow!("surface capabilities"));
         }
 
-        let formats = query_vec(|n, p| {
-            (sfp.get_physical_device_surface_formats_khr)(ctx.pdevice, ctx.surface(), n, p)
-        });
-        let present_modes = query_vec(|n, p| {
-            (sfp.get_physical_device_surface_present_modes_khr)(ctx.pdevice, ctx.surface(), n, p)
-        });
+        let formats = query_vec(
+            |n, p| (sfp.get_physical_device_surface_formats_khr)(ctx.pdevice, ctx.surface(), n, p),
+            "surface formats",
+        )?;
+        let present_modes = query_vec(
+            |n, p| {
+                (sfp.get_physical_device_surface_present_modes_khr)(
+                    ctx.pdevice,
+                    ctx.surface(),
+                    n,
+                    p,
+                )
+            },
+            "present modes",
+        )?;
         let formats = if formats.is_empty() {
             vec![vk::SurfaceFormatKHR::default()]
         } else {
@@ -152,18 +161,36 @@ impl Swapchain {
             }
             out
         };
-        let images =
-            query_vec(|n, p| (loader.fp().get_swapchain_images_khr)(device.handle(), handle, n, p));
+        let images = match query_vec(
+            |n, p| (loader.fp().get_swapchain_images_khr)(device.handle(), handle, n, p),
+            "swapchain images",
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                // partial: the swapchain itself is already created
+                ((*fp).destroy_swapchain_khr)(device.handle(), handle, ptr::null());
+                return Err(e);
+            }
+        };
         if images.is_empty() {
+            // partial: the swapchain itself is already created
+            ((*fp).destroy_swapchain_khr)(device.handle(), handle, ptr::null());
             return Err(anyhow!("swapchain has no images"));
         }
-        let done_sems = (0..images.len())
-            .map(|_| {
-                device
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-                    .expect("done sem")
-            })
-            .collect();
+        let mut done_sems: Vec<vk::Semaphore> = Vec::with_capacity(images.len());
+        for _ in 0..images.len() {
+            match device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) {
+                Ok(s) => done_sems.push(s),
+                Err(e) => {
+                    // partial: semaphores for the images before this one
+                    for s in done_sems.drain(..) {
+                        device.destroy_semaphore(s, None);
+                    }
+                    ((*fp).destroy_swapchain_khr)(device.handle(), handle, ptr::null());
+                    return Err(anyhow!("done sem: {e:?}"));
+                }
+            }
+        }
 
         Ok(Self {
             handle,
@@ -231,7 +258,28 @@ impl Swapchain {
         self.handle
     }
 
+    /// Inert value: holds no Vulkan resource, so `destroy()` on it does nothing.
+    /// Used when a stack has been torn down but the owning struct still exists.
+    pub fn null() -> Self {
+        Self {
+            handle: vk::SwapchainKHR::null(),
+            fp: ptr::null(),
+            images: Vec::new(),
+            done_sems: Vec::new(),
+            format: vk::Format::UNDEFINED,
+            extent: vk::Extent2D {
+                width: 0,
+                height: 0,
+            },
+            present_mode: vk::PresentModeKHR::FIFO,
+        }
+    }
+
     pub unsafe fn destroy(&self, device: &ash::Device) {
+        // null: already torn down, nothing to release
+        if self.handle == vk::SwapchainKHR::null() {
+            return;
+        }
         for s in &self.done_sems {
             device.destroy_semaphore(*s, None);
         }
@@ -240,14 +288,85 @@ impl Swapchain {
 }
 
 /// Two-step array query (count first, then data).
-pub unsafe fn query_vec<T>(mut call: impl FnMut(*mut u32, *mut T) -> vk::Result) -> Vec<T> {
+/// Two-step array query (count first, then data).
+///
+/// A failed query is an error, never an empty list: `n` after a failed call is
+/// not a trustworthy count, and an empty result would silently degrade the
+/// caller to defaults (a present mode falling back to FIFO, for instance).
+pub unsafe fn query_vec<T>(
+    mut call: impl FnMut(*mut u32, *mut T) -> vk::Result,
+    what: &'static str,
+) -> Result<Vec<T>> {
     let mut n = 0u32;
-    let _ = call(&mut n, ptr::null_mut());
+    let first = call(&mut n, ptr::null_mut());
+    if first != vk::Result::SUCCESS {
+        return Err(anyhow!("{what}: count query failed: {first:?}"));
+    }
     let mut v: Vec<T> = Vec::with_capacity(n as usize);
     let r = call(&mut n, v.as_mut_ptr());
-    if r != vk::Result::SUCCESS {
-        return Vec::new();
+    match r {
+        vk::Result::SUCCESS | vk::Result::INCOMPLETE => {}
+        other => return Err(anyhow!("{what}: query failed: {other:?}")),
     }
-    v.set_len(n as usize);
-    v
+    // on VK_INCOMPLETE the driver reports how many entries it actually wrote
+    let written = (n as usize).min(v.capacity());
+    v.set_len(written);
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::query_vec;
+    use ash::vk;
+
+    #[test]
+    fn failed_count_query_is_an_error() {
+        let r: anyhow::Result<Vec<u32>> =
+            unsafe { query_vec(|_, _| vk::Result::ERROR_OUT_OF_HOST_MEMORY, "test") };
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn failed_fetch_is_an_error() {
+        let mut calls = 0;
+        let r: anyhow::Result<Vec<u32>> = unsafe {
+            query_vec(
+                |n, p: *mut u32| {
+                    calls += 1;
+                    if p.is_null() {
+                        *n = 3;
+                        vk::Result::SUCCESS
+                    } else {
+                        vk::Result::ERROR_DEVICE_LOST
+                    }
+                },
+                "test",
+            )
+        };
+        assert!(r.is_err());
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn incomplete_keeps_only_written_entries() {
+        // the driver reports fewer entries than the allocated capacity: only
+        // those actually written may become part of the vector
+        let v: anyhow::Result<Vec<u32>> = unsafe {
+            query_vec(
+                |n, p: *mut u32| {
+                    if p.is_null() {
+                        *n = 4;
+                        vk::Result::SUCCESS
+                    } else {
+                        std::slice::from_raw_parts_mut(p, 2)[0] = 7;
+                        std::slice::from_raw_parts_mut(p, 2)[1] = 9;
+                        *n = 2;
+                        vk::Result::INCOMPLETE
+                    }
+                },
+                "test",
+            )
+        };
+        assert_eq!(v.unwrap(), vec![7, 9]);
+    }
 }

@@ -1,11 +1,10 @@
 //! bmsnt-framework engine library root.
 //!
 //! Layout (component style): `Graphics` (Vulkan backend, sprites,
-//! primitives), `Input`, `Logging`, `Platform` (SDL3 window, NVIDIA driver),
-//! `Statistics`, `Text`, `Testing` (the test browser lives inside the
-//! framework). The PascalCase folder name
-//! needs an explicit `#[path]` — Rust module identifiers cannot contain
-//! a dot.
+//! primitives), `Input`, `Logging`, `Platform` (SDL3 window), `Statistics`,
+//! `Text`, `Testing` (the test browser lives inside the framework). The
+//! PascalCase folder name needs explicit `#[path]` attributes — Rust module
+//! identifiers cannot contain a dot.
 
 #[path = "Graphics/graphics.rs"]
 pub mod graphics;

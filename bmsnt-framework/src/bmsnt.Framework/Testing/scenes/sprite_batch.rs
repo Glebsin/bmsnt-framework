@@ -1,9 +1,8 @@
-﻿/// stress scene: GPU-animated wobble sprites (target 1% low < 1 ms).
+/// stress scene: GPU-animated wobble sprites (target 1% low < 1 ms).
 /// Instances are built ONCE (base position + seed); the per-frame wobble is
 /// computed in the vertex shader from the per-image frame-time uniform, so
 /// the CPU does zero per-frame instance work: no 96 KB re-upload, no CB
 /// re-record, subpixel (unsnapped) motion for smooth movement.
-
 use crate::graphics::primitives::Rect;
 use crate::graphics::sprites::SpriteBatcher;
 use crate::input::InputCore;

@@ -20,7 +20,11 @@ struct Cap {
 }
 
 const fn k(sc: SDL_Scancode, label: &'static str) -> Cap {
-    Cap { sc, label, units: 1.0 }
+    Cap {
+        sc,
+        label,
+        units: 1.0,
+    }
 }
 
 const fn kw(sc: SDL_Scancode, label: &'static str, units: f32) -> Cap {
@@ -272,7 +276,11 @@ impl TestCase for KeyCombinationScreen {
                     y,
                     w,
                     KEY_H,
-                    if down { (0.92, 0.92, 0.92) } else { (0.30, 0.30, 0.30) },
+                    if down {
+                        (0.92, 0.92, 0.92)
+                    } else {
+                        (0.30, 0.30, 0.30)
+                    },
                     res,
                 );
                 // keycap label: dark on the pressed (bright) cap, dim otherwise
@@ -284,7 +292,11 @@ impl TestCase for KeyCombinationScreen {
                     LABEL_SCALE,
                     res.0,
                     res.1,
-                    if down { (0.10, 0.10, 0.10) } else { (0.75, 0.75, 0.75) },
+                    if down {
+                        (0.10, 0.10, 0.10)
+                    } else {
+                        (0.75, 0.75, 0.75)
+                    },
                 ));
                 x += cap.units * PITCH;
             }
@@ -302,7 +314,11 @@ impl TestCase for KeyCombinationScreen {
                 y,
                 w,
                 KEY_H,
-                if down { (0.92, 0.92, 0.92) } else { (0.30, 0.30, 0.30) },
+                if down {
+                    (0.92, 0.92, 0.92)
+                } else {
+                    (0.30, 0.30, 0.30)
+                },
                 res,
             );
             let lw = label.len() as f32 * 6.0 * LABEL_SCALE;
@@ -313,7 +329,11 @@ impl TestCase for KeyCombinationScreen {
                 LABEL_SCALE,
                 res.0,
                 res.1,
-                if down { (0.10, 0.10, 0.10) } else { (0.75, 0.75, 0.75) },
+                if down {
+                    (0.10, 0.10, 0.10)
+                } else {
+                    (0.75, 0.75, 0.75)
+                },
             ));
             x += 5.0 * PITCH;
         }

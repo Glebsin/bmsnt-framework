@@ -14,7 +14,8 @@ use std::ptr;
 use ash::vk;
 
 use super::vulkan::device::GfxContext;
-use super::vulkan::renderer::check_region_index;
+use super::vulkan::device::Retained;
+use super::vulkan::renderer::{check_region_index, unmap_if_present};
 
 /// per-frame instance limit
 pub const MAX_INSTANCES: usize = 4096;
@@ -201,6 +202,49 @@ impl SpriteBatcher {
     /// Creates Vulkan buffers/memory and maps them; `ctx` must be a valid
     /// initialized GfxContext.
     pub unsafe fn new(ctx: &GfxContext, region_count: usize) -> Result<Self> {
+        // Build into a null-initialised batcher: every created object is owned
+        // by the struct, so a failure at any step releases the partial result
+        // through `destroy()` instead of leaking the atlas, view, sampler,
+        // descriptor pool and buffers (the previous version lost all of them
+        // when a later step failed).
+        let mut sb = Self::empty();
+        if let Err(e) = unsafe { sb.build(ctx, region_count) } {
+            unsafe { sb.destroy(ctx.device()) };
+            return Err(e);
+        }
+        Ok(sb)
+    }
+
+    /// All-null value: destroying it does nothing (Vulkan ignores null handles).
+    pub fn empty() -> Self {
+        Self {
+            pipeline: vk::Pipeline::null(),
+            layout: vk::PipelineLayout::null(),
+            desc_layout: vk::DescriptorSetLayout::null(),
+            desc_pool: vk::DescriptorPool::null(),
+            desc_sets: Vec::new(),
+            time_buf: vk::Buffer::null(),
+            time_mem: vk::DeviceMemory::null(),
+            time_map: ptr::null_mut(),
+            time_regions: 0,
+            atlas_img: vk::Image::null(),
+            atlas_mem: vk::DeviceMemory::null(),
+            atlas_view: vk::ImageView::null(),
+            sampler: vk::Sampler::null(),
+            inst_buf: vk::Buffer::null(),
+            inst_mem: vk::DeviceMemory::null(),
+            inst_map: ptr::null_mut(),
+            inst_regions: 0,
+            inst_buf_bytes: 0,
+            instances: Vec::new(),
+            cur_section: None,
+            sections: Vec::new(),
+        }
+    }
+
+    /// Fill a fresh, empty batcher; `destroy()` releases whatever it created
+    /// if this returns an error.
+    unsafe fn build(&mut self, ctx: &GfxContext, region_count: usize) -> Result<()> {
         let device = ctx.device();
 
         // --- bake the atlas (CPU, in memory; no image crate needed) ---
@@ -224,8 +268,10 @@ impl SpriteBatcher {
             initial_layout: vk::ImageLayout::UNDEFINED,
             ..Default::default()
         };
-        let atlas_img = device.create_image(&img_info, None).expect("atlas image");
-        let img_req = device.get_image_memory_requirements(atlas_img);
+        self.atlas_img = device
+            .create_image(&img_info, None)
+            .map_err(|e| anyhow!("atlas image: {e:?}"))?;
+        let img_req = device.get_image_memory_requirements(self.atlas_img);
         let mem_props = ctx
             .instance()
             .get_physical_device_memory_properties(ctx.pdevice);
@@ -237,7 +283,7 @@ impl SpriteBatcher {
                         .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
             })
             .ok_or_else(|| anyhow!("device local memory type"))? as u32;
-        let atlas_mem = device
+        self.atlas_mem = device
             .allocate_memory(
                 &vk::MemoryAllocateInfo {
                     allocation_size: img_req.size,
@@ -246,21 +292,28 @@ impl SpriteBatcher {
                 },
                 None,
             )
-            .expect("atlas mem");
+            .map_err(|e| anyhow!("atlas mem: {e:?}"))?;
         device
-            .bind_image_memory(atlas_img, atlas_mem, 0)
-            .expect("bind atlas");
+            .bind_image_memory(self.atlas_img, self.atlas_mem, 0)
+            .map_err(|e| anyhow!("bind atlas: {e:?}"))?;
 
         // --- staging buffer + upload with a one-time command buffer ---
         let byte_size = pixels.len() as u64;
-        let (staging, staging_mem) = {
+        let mut scratch = Scratch::new(device);
+        {
             let buf_info = vk::BufferCreateInfo {
                 size: byte_size,
                 usage: vk::BufferUsageFlags::TRANSFER_SRC,
                 sharing_mode: vk::SharingMode::EXCLUSIVE,
                 ..Default::default()
             };
-            let buf = device.create_buffer(&buf_info, None).expect("staging");
+            let buf = device
+                .create_buffer(&buf_info, None)
+                .map_err(|e| anyhow!("staging: {e:?}"))?;
+            let fail_buf = |e: anyhow::Error| {
+                unsafe { device.destroy_buffer(buf, None) };
+                e
+            };
             let req = device.get_buffer_memory_requirements(buf);
             let host_idx = (0..mem_props.memory_type_count)
                 .find(|i| {
@@ -271,26 +324,37 @@ impl SpriteBatcher {
                                 | vk::MemoryPropertyFlags::HOST_COHERENT,
                         )
                 })
-                .ok_or_else(|| anyhow!("host visible memory type"))?
+                .ok_or_else(|| fail_buf(anyhow!("host visible memory type")))?
                 as u32;
-            let mem = device
-                .allocate_memory(
-                    &vk::MemoryAllocateInfo {
-                        allocation_size: req.size,
-                        memory_type_index: host_idx,
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .expect("staging mem");
+            let mem = match device.allocate_memory(
+                &vk::MemoryAllocateInfo {
+                    allocation_size: req.size,
+                    memory_type_index: host_idx,
+                    ..Default::default()
+                },
+                None,
+            ) {
+                Ok(m) => m,
+                Err(e) => return Err(fail_buf(anyhow!("staging mem: {e:?}"))),
+            };
+            let fail_all = |e: anyhow::Error| {
+                unsafe { device.destroy_buffer(buf, None) };
+                unsafe { device.free_memory(mem, None) };
+                e
+            };
             device
                 .bind_buffer_memory(buf, mem, 0)
-                .expect("bind staging");
+                .map_err(|e| fail_all(anyhow!("bind staging: {e:?}")))?;
             let map = device
                 .map_memory(mem, 0, byte_size, vk::MemoryMapFlags::empty())
-                .expect("map staging");
+                .map_err(|e| {
+                    unsafe { device.destroy_buffer(buf, None) };
+                    unsafe { device.free_memory(mem, None) };
+                    anyhow!("map staging: {e:?}")
+                })?;
             ptr::copy_nonoverlapping(pixels.as_ptr(), map as *mut u8, pixels.len());
-            (buf, mem)
+            scratch.buf = Some(buf);
+            scratch.mem = Some(mem);
         };
 
         // one-time command buffer: layout transitions + copy
@@ -302,6 +366,7 @@ impl SpriteBatcher {
         let tmp_pool = device
             .create_command_pool(&cp_info, None)
             .map_err(|e| anyhow!("tmp cmd pool: {e:?}"))?;
+        scratch.pool = Some(tmp_pool);
         let cb = device
             .allocate_command_buffers(&vk::CommandBufferAllocateInfo {
                 command_pool: tmp_pool,
@@ -312,7 +377,7 @@ impl SpriteBatcher {
             .map_err(|e| anyhow!("tmp cmd: {e:?}"))?[0];
         device
             .begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())
-            .expect("begin tmp cmd");
+            .map_err(|e| anyhow!("begin tmp cmd: {e:?}"))?;
 
         let range = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -328,7 +393,7 @@ impl SpriteBatcher {
             new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
             dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            image: atlas_img,
+            image: self.atlas_img,
             subresource_range: range,
             ..Default::default()
         };
@@ -359,8 +424,8 @@ impl SpriteBatcher {
         };
         device.cmd_copy_buffer_to_image(
             cb,
-            staging,
-            atlas_img,
+            scratch.buf.unwrap_or(vk::Buffer::null()),
+            self.atlas_img,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &[copy],
         );
@@ -371,7 +436,7 @@ impl SpriteBatcher {
             new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
             dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            image: atlas_img,
+            image: self.atlas_img,
             subresource_range: range,
             ..Default::default()
         };
@@ -384,7 +449,9 @@ impl SpriteBatcher {
             &[],
             &[post],
         );
-        device.end_command_buffer(cb).expect("end tmp cmd");
+        device
+            .end_command_buffer(cb)
+            .map_err(|e| anyhow!("end tmp cmd: {e:?}"))?;
         let upload_submit = vk::SubmitInfo {
             command_buffer_count: 1,
             p_command_buffers: &cb,
@@ -392,19 +459,40 @@ impl SpriteBatcher {
         };
         device
             .queue_submit(ctx.queue, &[upload_submit], vk::Fence::null())
-            .expect("submit upload");
-        device.device_wait_idle().expect("wait upload");
+            .map_err(|e| anyhow!("submit upload: {e:?}"))?;
+        match device.device_wait_idle() {
+            Ok(()) => {}
+            // the spec treats DEVICE_LOST as success for "is this in use"
+            Err(vk::Result::ERROR_DEVICE_LOST) => {}
+            // any other result leaves completion unconfirmed: the upload buffers
+            // (VUID-vkDestroyBuffer-buffer-00922) so they are parked on the
+            // context and freed right before the device
+            Err(other) => {
+                crate::elog!("sprite upload: wait idle {other:?}; scratch parked");
+                if let (Some(b), Some(m)) = (scratch.buf.take(), scratch.mem.take()) {
+                    ctx.retain(Retained::Buffer(b, m, true));
+                }
+                if let Some(p) = scratch.pool.take() {
+                    ctx.retain(Retained::CommandPool(p));
+                }
+                return Err(anyhow!("sprite upload idle: {other:?}"));
+            }
+        }
 
-        device.unmap_memory(staging_mem);
-        device.destroy_buffer(staging, None);
-        device.free_memory(staging_mem, None);
-        device.destroy_command_pool(tmp_pool, None);
+        if let (Some(b), Some(m)) = (scratch.buf.take(), scratch.mem.take()) {
+            device.unmap_memory(m);
+            device.destroy_buffer(b, None);
+            device.free_memory(m, None);
+        }
+        if let Some(p) = scratch.pool.take() {
+            device.destroy_command_pool(p, None);
+        }
 
         // --- image view + sampler + descriptor ---
-        let atlas_view = device
+        self.atlas_view = device
             .create_image_view(
                 &vk::ImageViewCreateInfo {
-                    image: atlas_img,
+                    image: self.atlas_img,
                     view_type: vk::ImageViewType::TYPE_2D,
                     format: vk::Format::R8G8B8A8_UNORM,
                     subresource_range: range,
@@ -413,7 +501,7 @@ impl SpriteBatcher {
                 None,
             )
             .map_err(|e| anyhow!("atlas view: {e:?}"))?;
-        let sampler = device
+        self.sampler = device
             .create_sampler(
                 &vk::SamplerCreateInfo {
                     mag_filter: vk::Filter::LINEAR,
@@ -458,7 +546,7 @@ impl SpriteBatcher {
             ..Default::default()
         };
         let bindings = [b_image, b_sampler, b_time];
-        let desc_layout = device
+        self.desc_layout = device
             .create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo {
                     binding_count: bindings.len() as u32,
@@ -468,7 +556,7 @@ impl SpriteBatcher {
                 None,
             )
             .map_err(|e| anyhow!("desc layout: {e:?}"))?;
-        let desc_pool = device
+        self.desc_pool = device
             .create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo {
                     max_sets: region_count as u32,
@@ -493,29 +581,19 @@ impl SpriteBatcher {
                 None,
             )
             .map_err(|e| anyhow!("desc pool: {e:?}"))?;
-        let set_layouts: Vec<vk::DescriptorSetLayout> =
-            vec![desc_layout; region_count];
-        let desc_sets = device
+        let set_layouts: Vec<vk::DescriptorSetLayout> = vec![self.desc_layout; region_count];
+        self.desc_sets = device
             .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo {
-                descriptor_pool: desc_pool,
+                descriptor_pool: self.desc_pool,
                 descriptor_set_count: region_count as u32,
                 p_set_layouts: set_layouts.as_ptr(),
                 ..Default::default()
             })
             .map_err(|e| anyhow!("desc sets: {e:?}"))?;
-        let tex_infos = [vk::DescriptorImageInfo {
-            image_view: atlas_view,
-            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            ..Default::default()
-        }];
-        let sampler_infos = [vk::DescriptorImageInfo {
-            sampler,
-            ..Default::default()
-        }];
         // one mapped time region per image; stride = 256 B keeps every
         // descriptor offset aligned with minUniformBufferOffsetAlignment
         let time_buf_size = TIME_STRIDE * region_count as u64;
-        let time_buf = device
+        self.time_buf = device
             .create_buffer(
                 &vk::BufferCreateInfo {
                     size: time_buf_size,
@@ -526,7 +604,7 @@ impl SpriteBatcher {
                 None,
             )
             .map_err(|e| anyhow!("time buf: {e:?}"))?;
-        let time_req = device.get_buffer_memory_requirements(time_buf);
+        let time_req = device.get_buffer_memory_requirements(self.time_buf);
         let time_mem_idx = (0..mem_props.memory_type_count)
             .find(|i| {
                 let ty = mem_props.memory_types[*i as usize];
@@ -537,7 +615,7 @@ impl SpriteBatcher {
                     )
             })
             .ok_or_else(|| anyhow!("time buf: no host visible memory type"))?;
-        let time_mem = device
+        self.time_mem = device
             .allocate_memory(
                 &vk::MemoryAllocateInfo {
                     allocation_size: time_req.size,
@@ -548,58 +626,27 @@ impl SpriteBatcher {
             )
             .map_err(|e| anyhow!("time mem: {e:?}"))?;
         device
-            .bind_buffer_memory(time_buf, time_mem, 0)
+            .bind_buffer_memory(self.time_buf, self.time_mem, 0)
             .map_err(|e| anyhow!("bind time buf: {e:?}"))?;
-        let time_map = device
-            .map_memory(time_mem, 0, time_buf_size, vk::MemoryMapFlags::empty())
+        self.time_map = device
+            .map_memory(self.time_mem, 0, time_buf_size, vk::MemoryMapFlags::empty())
             .map_err(|e| anyhow!("map time buf: {e:?}"))? as *mut u8;
-        let time_infos: Vec<vk::DescriptorBufferInfo> = (0..region_count)
-            .map(|i| vk::DescriptorBufferInfo {
-                buffer: time_buf,
-                offset: TIME_STRIDE * i as u64,
-                range: 16,
-            })
-            .collect();
-        let writes: Vec<vk::WriteDescriptorSet> = (0..region_count)
-            .map(|i| {
-                vk::WriteDescriptorSet {
-                    dst_set: desc_sets[i],
-                    dst_binding: 2,
-                    descriptor_count: 1,
-                    descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
-                    p_buffer_info: time_infos.as_ptr().add(i),
-                    ..Default::default()
-                }
-            })
-            .collect();
-        let mut all_writes = Vec::new();
-        for i in 0..region_count {
-            all_writes.push(vk::WriteDescriptorSet {
-                dst_set: desc_sets[i],
-                dst_binding: 0,
-                descriptor_count: 1,
-                descriptor_type: vk::DescriptorType::SAMPLED_IMAGE,
-                p_image_info: tex_infos.as_ptr(),
-                ..Default::default()
-            });
-            all_writes.push(vk::WriteDescriptorSet {
-                dst_set: desc_sets[i],
-                dst_binding: 1,
-                descriptor_count: 1,
-                descriptor_type: vk::DescriptorType::SAMPLER,
-                p_image_info: sampler_infos.as_ptr(),
-                ..Default::default()
-            });
-        }
-        all_writes.extend(writes);
-        device.update_descriptor_sets(&all_writes, &[]);
+        self.time_regions = region_count;
+        write_set_bindings(
+            device,
+            &self.desc_sets,
+            self.atlas_view,
+            self.sampler,
+            self.time_buf,
+            region_count,
+        );
 
         // --- pipeline layout ---
-        let layout = device
+        self.layout = device
             .create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo {
                     set_layout_count: 1,
-                    p_set_layouts: [desc_layout].as_ptr(),
+                    p_set_layouts: [self.desc_layout].as_ptr(),
                     ..Default::default()
                 },
                 None,
@@ -737,43 +784,33 @@ impl SpriteBatcher {
             p_multisample_state: &multisample,
             p_color_blend_state: &blend_state,
             p_dynamic_state: &dynamic_state,
-            layout,
+            layout: self.layout,
             p_next: &mut rendering_create as *mut _ as *const c_void,
             ..Default::default()
         };
-        let pipelines = device
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
-            .map_err(|e| anyhow!("sprite pipeline: {e:?}"))?;
-        let pipeline = pipelines[0];
+        let pipelines = match device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            &[pipeline_info],
+            None,
+        ) {
+            Ok(p) => p,
+            Err((_, e)) => {
+                device.destroy_shader_module(sm, None);
+                return Err(anyhow!("sprite pipeline: {e:?}"));
+            }
+        };
+        self.pipeline = pipelines[0];
         device.destroy_shader_module(sm, None);
 
         // --- instance ring buffer (host visible, one region per image) ---
         let (inst_buf, inst_mem, inst_map, inst_buf_bytes) =
             unsafe { alloc_instance_regions(device, &mem_props, region_count)? };
-
-        Ok(Self {
-            pipeline,
-            layout,
-            desc_layout,
-            desc_pool,
-            desc_sets,
-            time_buf,
-            time_mem,
-            time_map,
-            time_regions: region_count,
-            atlas_img,
-            atlas_mem,
-            atlas_view,
-            sampler,
-            inst_buf,
-            inst_mem,
-            inst_map,
-            inst_regions: region_count,
-            inst_buf_bytes,
-            instances: Vec::new(),
-            cur_section: None,
-            sections: Vec::new(),
-        })
+        self.inst_buf = inst_buf;
+        self.inst_mem = inst_mem;
+        self.inst_map = inst_map;
+        self.inst_regions = region_count;
+        self.inst_buf_bytes = inst_buf_bytes;
+        Ok(())
     }
 
     // --- CPU-side batching ---
@@ -1076,151 +1113,105 @@ impl SpriteBatcher {
         let mem_props = ctx
             .instance()
             .get_physical_device_memory_properties(ctx.pdevice);
-        // allocate the replacement FIRST: on any failure the old allocation
-        // stays intact and usable (transactional growth)
-        let (inst_buf, inst_mem, inst_map, inst_buf_bytes) =
+        // --- build the WHOLE replacement first: instance regions, time UBO,
+        // descriptor pool and sets. The old generation stays intact until every
+        // new object exists, so a failure at any step leaves the batcher
+        // exactly as it was instead of half-grown ---
+        let (new_inst_buf, new_inst_mem, new_inst_map, new_inst_bytes) =
             unsafe { alloc_instance_regions(device, &mem_props, image_count)? };
-        // replacement fully initialized — only now retire the old allocation
-        // (unmap, then destroy the buffer to release the memory binding, then free)
-        unsafe { device.unmap_memory(self.inst_mem) };
-        unsafe { device.destroy_buffer(self.inst_buf, None) };
-        unsafe { device.free_memory(self.inst_mem, None) };
-        self.inst_buf = inst_buf;
-        self.inst_mem = inst_mem;
-        self.inst_map = inst_map;
-        self.inst_regions = image_count;
-        self.inst_buf_bytes = inst_buf_bytes;
-        // time UBO + descriptor sets are sized by the image count too; the
-        // device is idle here (recreation path), replace them transactionally
-        unsafe { device.unmap_memory(self.time_mem) };
-        unsafe { device.destroy_buffer(self.time_buf, None) };
-        unsafe { device.free_memory(self.time_mem, None) };
-        // the pool was sized for the old image count: recreate it wholesale
-        unsafe { device.destroy_descriptor_pool(self.desc_pool, None) };
-        self.desc_pool = device
-            .create_descriptor_pool(
-                &vk::DescriptorPoolCreateInfo {
-                    max_sets: image_count as u32,
-                    pool_size_count: 3,
-                    p_pool_sizes: [
-                        vk::DescriptorPoolSize {
-                            ty: vk::DescriptorType::SAMPLED_IMAGE,
-                            descriptor_count: image_count as u32,
-                        },
-                        vk::DescriptorPoolSize {
-                            ty: vk::DescriptorType::SAMPLER,
-                            descriptor_count: image_count as u32,
-                        },
-                        vk::DescriptorPoolSize {
-                            ty: vk::DescriptorType::UNIFORM_BUFFER,
-                            descriptor_count: image_count as u32,
-                        },
-                    ]
-                    .as_ptr(),
-                    ..Default::default()
-                },
-                None,
-            )
-            .expect("recreate desc pool");
-        let set_layouts: Vec<vk::DescriptorSetLayout> =
-            vec![self.desc_layout; image_count];
-        self.desc_sets = device
-            .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo {
-                descriptor_pool: self.desc_pool,
-                descriptor_set_count: image_count as u32,
-                p_set_layouts: set_layouts.as_ptr(),
+        let (new_time_buf, new_time_mem, new_time_map) =
+            match unsafe { alloc_time_buffer(device, &mem_props, image_count) } {
+                Ok(t) => t,
+                Err(e) => {
+                    unsafe { destroy_mapped_buffer(device, new_inst_buf, new_inst_mem) };
+                    return Err(e);
+                }
+            };
+        let new_pool = match device.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo {
+                max_sets: image_count as u32,
+                pool_size_count: 3,
+                p_pool_sizes: [
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::SAMPLED_IMAGE,
+                        descriptor_count: image_count as u32,
+                    },
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::SAMPLER,
+                        descriptor_count: image_count as u32,
+                    },
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::UNIFORM_BUFFER,
+                        descriptor_count: image_count as u32,
+                    },
+                ]
+                .as_ptr(),
                 ..Default::default()
-            })
-            .expect("reallocate desc sets")
-            .to_vec();
-        unsafe { self.create_time_buffer(device, &mem_props, image_count)? };
-        Ok(())
-    }
-
-    /// (Re)create the per-image time UBO and its binding-2 descriptor writes.
-    /// Sets must already be allocated; the device must be idle (recreation
-    /// path): the old buffer is replaced, never aliased with live GPU work.
-    unsafe fn create_time_buffer(
-        &mut self,
-        device: &ash::Device,
-        mem_props: &vk::PhysicalDeviceMemoryProperties,
-        image_count: usize,
-    ) -> Result<()> {
-        let time_buf_size = TIME_STRIDE * image_count as u64;
-        let time_buf = device
-            .create_buffer(
-                &vk::BufferCreateInfo {
-                    size: time_buf_size,
-                    usage: vk::BufferUsageFlags::UNIFORM_BUFFER,
-                    sharing_mode: vk::SharingMode::EXCLUSIVE,
-                    ..Default::default()
-                },
-                None,
-            )
-            .map_err(|e| anyhow!("time buf: {e:?}"))?;
-        let fail_buf = |e: anyhow::Error| {
-            unsafe { device.destroy_buffer(time_buf, None) };
-            e
+            },
+            None,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { destroy_mapped_buffer(device, new_time_buf, new_time_mem) };
+                unsafe { destroy_mapped_buffer(device, new_inst_buf, new_inst_mem) };
+                return Err(anyhow!("recreate desc pool: {e:?}"));
+            }
         };
-        let time_req = device.get_buffer_memory_requirements(time_buf);
-        let time_mem_idx = (0..mem_props.memory_type_count)
-            .find(|i| {
-                let ty = mem_props.memory_types[*i as usize];
-                time_req.memory_type_bits & (1 << i) != 0
-                    && ty.property_flags.contains(
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    )
-            })
-            .ok_or_else(|| fail_buf(anyhow!("time buf: no host visible memory type")))?;
-        let time_mem = device
-            .allocate_memory(
-                &vk::MemoryAllocateInfo {
-                    allocation_size: time_req.size,
-                    memory_type_index: time_mem_idx,
-                    ..Default::default()
-                },
-                None,
+        let set_layouts: Vec<vk::DescriptorSetLayout> = vec![self.desc_layout; image_count];
+        let new_sets = match device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo {
+            descriptor_pool: new_pool,
+            descriptor_set_count: image_count as u32,
+            p_set_layouts: set_layouts.as_ptr(),
+            ..Default::default()
+        }) {
+            Ok(s) => s.to_vec(),
+            Err(e) => {
+                unsafe { device.destroy_descriptor_pool(new_pool, None) };
+                unsafe { destroy_mapped_buffer(device, new_time_buf, new_time_mem) };
+                unsafe { destroy_mapped_buffer(device, new_inst_buf, new_inst_mem) };
+                return Err(anyhow!("reallocate desc sets: {e:?}"));
+            }
+        };
+        // all three bindings, not just the time UBO: a reallocated set has
+        // nothing written yet
+        unsafe {
+            write_set_bindings(
+                device,
+                &new_sets,
+                self.atlas_view,
+                self.sampler,
+                new_time_buf,
+                image_count,
             )
-            .map_err(|e| fail_buf(anyhow!("time mem: {e:?}")))?;
-        if let Err(e) = device.bind_buffer_memory(time_buf, time_mem, 0) {
-            unsafe { device.free_memory(time_mem, None) };
-            return Err(fail_buf(anyhow!("bind time buf: {e:?}")));
-        }
-        let time_map = device
-            .map_memory(time_mem, 0, time_buf_size, vk::MemoryMapFlags::empty())
-            .map_err(|e| fail_buf(anyhow!("map time buf: {e:?}")))? as *mut u8;
-        let time_infos: Vec<vk::DescriptorBufferInfo> = (0..image_count)
-            .map(|i| vk::DescriptorBufferInfo {
-                buffer: time_buf,
-                offset: TIME_STRIDE * i as u64,
-                range: 16,
-            })
-            .collect();
-        let writes: Vec<vk::WriteDescriptorSet> = (0..image_count)
-            .map(|i| vk::WriteDescriptorSet {
-                dst_set: self.desc_sets[i],
-                dst_binding: 2,
-                descriptor_count: 1,
-                descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
-                p_buffer_info: time_infos.as_ptr().add(i),
-                ..Default::default()
-            })
-            .collect();
-        device.update_descriptor_sets(&writes, &[]);
-        self.time_buf = time_buf;
-        self.time_mem = time_mem;
-        self.time_map = time_map;
+        };
+
+        // --- replacement complete: retire the old generation and swap in the
+        // new one. Nothing below can fail. ---
+        unsafe { destroy_mapped_buffer(device, self.inst_buf, self.inst_mem) };
+        unsafe { destroy_mapped_buffer(device, self.time_buf, self.time_mem) };
+        unsafe { device.destroy_descriptor_pool(self.desc_pool, None) };
+        self.inst_buf = new_inst_buf;
+        self.inst_mem = new_inst_mem;
+        self.inst_map = new_inst_map;
+        self.inst_regions = image_count;
+        self.inst_buf_bytes = new_inst_bytes;
+        self.time_buf = new_time_buf;
+        self.time_mem = new_time_mem;
+        self.time_map = new_time_map;
         self.time_regions = image_count;
+        self.desc_pool = new_pool;
+        self.desc_sets = new_sets;
         Ok(())
     }
 
     pub unsafe fn destroy(&self, device: &ash::Device) {
-        // unmap, then destroy the buffer (releases the memory binding), then free
-        device.unmap_memory(self.inst_mem);
+        // unmap, then destroy the buffer (releases the memory binding), then free.
+        // The unmaps are guarded: an inert ("empty") batcher holds null handles
+        // and vkUnmapMemory does not accept VK_NULL_HANDLE.
+        unmap_if_present(device, self.inst_mem);
         device.destroy_buffer(self.inst_buf, None);
         device.free_memory(self.inst_mem, None);
-        device.unmap_memory(self.time_mem);
+        unmap_if_present(device, self.time_mem);
         device.destroy_buffer(self.time_buf, None);
         device.free_memory(self.time_mem, None);
         device.destroy_descriptor_pool(self.desc_pool, None);
@@ -1231,6 +1222,174 @@ impl SpriteBatcher {
         device.free_memory(self.atlas_mem, None);
         device.destroy_pipeline(self.pipeline, None);
         device.destroy_pipeline_layout(self.layout, None);
+    }
+}
+
+/// HOST_VISIBLE|HOST_COHERENT uniform buffer holding one mapped time region
+/// per swapchain image; the descriptor writes are done by the caller against
+/// the set generation it is building.
+unsafe fn alloc_time_buffer(
+    device: &ash::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    image_count: usize,
+) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
+    // stride = 256 B keeps every descriptor offset aligned with
+    // minUniformBufferOffsetAlignment
+    let size = TIME_STRIDE * image_count as u64;
+    let buf = device
+        .create_buffer(
+            &vk::BufferCreateInfo {
+                size,
+                usage: vk::BufferUsageFlags::UNIFORM_BUFFER,
+                sharing_mode: vk::SharingMode::EXCLUSIVE,
+                ..Default::default()
+            },
+            None,
+        )
+        .map_err(|e| anyhow!("time buf: {e:?}"))?;
+    let fail_buf = |e: anyhow::Error| {
+        unsafe { device.destroy_buffer(buf, None) };
+        e
+    };
+    let req = device.get_buffer_memory_requirements(buf);
+    let mem_idx = (0..mem_props.memory_type_count)
+        .find(|i| {
+            let ty = mem_props.memory_types[*i as usize];
+            req.memory_type_bits & (1 << i) != 0
+                && ty.property_flags.contains(
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+        })
+        .ok_or_else(|| fail_buf(anyhow!("time buf: no host visible memory type")))?;
+    let mem = match device.allocate_memory(
+        &vk::MemoryAllocateInfo {
+            allocation_size: req.size,
+            memory_type_index: mem_idx,
+            ..Default::default()
+        },
+        None,
+    ) {
+        Ok(m) => m,
+        Err(e) => return Err(fail_buf(anyhow!("time mem: {e:?}"))),
+    };
+    if let Err(e) = device.bind_buffer_memory(buf, mem, 0) {
+        // the binding did not happen, so the two objects are independent;
+        // buffer first anyway, matching every other teardown path
+        unsafe { device.destroy_buffer(buf, None) };
+        unsafe { device.free_memory(mem, None) };
+        return Err(anyhow!("bind time buf: {e:?}"));
+    }
+    match device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()) {
+        Ok(m) => Ok((buf, mem, m as *mut u8)),
+        Err(e) => {
+            // a bound buffer must be destroyed BEFORE the memory it is bound
+            // to; no unmap: this mapping never succeeded
+            unsafe { device.destroy_buffer(buf, None) };
+            unsafe { device.free_memory(mem, None) };
+            Err(anyhow!("map time buf: {e:?}"))
+        }
+    }
+}
+
+/// Release a persistently mapped buffer: unmap, destroy the buffer (which
+/// releases the memory binding), then free the memory.
+unsafe fn destroy_mapped_buffer(device: &ash::Device, buf: vk::Buffer, mem: vk::DeviceMemory) {
+    unmap_if_present(device, mem);
+    device.destroy_buffer(buf, None);
+    device.free_memory(mem, None);
+}
+
+/// Write every binding the sprite pipeline samples — 0 atlas image, 1 sampler,
+/// 2 per-image time UBO — for a freshly allocated set generation.
+///
+/// All of them, because a reallocated set starts out with nothing written:
+/// writing only binding 2 leaves the atlas bindings undefined.
+unsafe fn write_set_bindings(
+    device: &ash::Device,
+    sets: &[vk::DescriptorSet],
+    atlas_view: vk::ImageView,
+    sampler: vk::Sampler,
+    time_buf: vk::Buffer,
+    image_count: usize,
+) {
+    let tex_info = [vk::DescriptorImageInfo {
+        image_view: atlas_view,
+        image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        ..Default::default()
+    }];
+    let sampler_info = [vk::DescriptorImageInfo {
+        sampler,
+        ..Default::default()
+    }];
+    let time_infos: Vec<vk::DescriptorBufferInfo> = (0..image_count)
+        .map(|i| vk::DescriptorBufferInfo {
+            buffer: time_buf,
+            offset: TIME_STRIDE * i as u64,
+            range: 16,
+        })
+        .collect();
+    let mut writes = Vec::with_capacity(image_count * 3);
+    for i in 0..image_count {
+        writes.push(vk::WriteDescriptorSet {
+            dst_set: sets[i],
+            dst_binding: 0,
+            descriptor_count: 1,
+            descriptor_type: vk::DescriptorType::SAMPLED_IMAGE,
+            p_image_info: tex_info.as_ptr(),
+            ..Default::default()
+        });
+        writes.push(vk::WriteDescriptorSet {
+            dst_set: sets[i],
+            dst_binding: 1,
+            descriptor_count: 1,
+            descriptor_type: vk::DescriptorType::SAMPLER,
+            p_image_info: sampler_info.as_ptr(),
+            ..Default::default()
+        });
+        writes.push(vk::WriteDescriptorSet {
+            dst_set: sets[i],
+            dst_binding: 2,
+            descriptor_count: 1,
+            descriptor_type: vk::DescriptorType::UNIFORM_BUFFER,
+            p_buffer_info: time_infos.as_ptr().add(i),
+            ..Default::default()
+        });
+    }
+    device.update_descriptor_sets(&writes, &[]);
+}
+
+/// Staging buffer + temporary command pool used only while the atlas is
+/// uploaded; whatever is still owned when it goes out of scope is released.
+struct Scratch<'a> {
+    device: &'a ash::Device,
+    buf: Option<vk::Buffer>,
+    mem: Option<vk::DeviceMemory>,
+    pool: Option<vk::CommandPool>,
+}
+
+impl<'a> Scratch<'a> {
+    fn new(device: &'a ash::Device) -> Self {
+        Self {
+            device,
+            buf: None,
+            mem: None,
+            pool: None,
+        }
+    }
+}
+
+impl Drop for Scratch<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if let (Some(b), Some(m)) = (self.buf.take(), self.mem.take()) {
+                self.device.unmap_memory(m);
+                self.device.destroy_buffer(b, None);
+                self.device.free_memory(m, None);
+            }
+            if let Some(p) = self.pool.take() {
+                self.device.destroy_command_pool(p, None);
+            }
+        }
     }
 }
 

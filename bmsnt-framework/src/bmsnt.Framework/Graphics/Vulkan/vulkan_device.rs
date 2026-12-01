@@ -7,6 +7,37 @@ use std::ptr;
 use ash::vk;
 use ash::{Entry, Instance};
 
+/// A device object that could not be released at the moment its owner failed:
+/// the device might still have been referencing it then, and Vulkan forbids
+/// destroying a resource that commands still use (`VUID-vkDestroyBuffer-buffer-00922`
+/// and its siblings). Such objects are parked here and destroyed right before
+/// the `VkDevice`, because leaving them behind would violate
+/// `VUID-vkDestroyDevice-device-05137`.
+// only the `profiling` feature's calibration parks objects today
+#[cfg_attr(not(feature = "profiling"), allow(dead_code))]
+pub(crate) enum Retained {
+    CommandPool(vk::CommandPool),
+    QueryPool(vk::QueryPool),
+    /// buffer, its memory, and whether the memory is still mapped
+    Buffer(vk::Buffer, vk::DeviceMemory, bool),
+}
+
+impl Retained {
+    unsafe fn destroy(self, device: &ash::Device) {
+        match self {
+            Retained::CommandPool(p) => device.destroy_command_pool(p, None),
+            Retained::QueryPool(q) => device.destroy_query_pool(q, None),
+            Retained::Buffer(buf, mem, mapped) => {
+                if mapped {
+                    device.unmap_memory(mem);
+                }
+                device.destroy_buffer(buf, None);
+                device.free_memory(mem, None);
+            }
+        }
+    }
+}
+
 pub struct GfxContext {
     /// keeps the Vulkan loader alive; must not be dropped early
     #[allow(dead_code)]
@@ -17,15 +48,16 @@ pub struct GfxContext {
     device: ash::Device,
     pub queue_family: u32,
     pub queue: vk::Queue,
-    /// queues created in the frame family (1 = off-thread present impossible)
+    /// queues created in the frame family
     pub queue_count: u32,
-    /// second queue of the same family for the off-thread present
-    pub present_queue: Option<vk::Queue>,
     surface_instance: ash::khr::surface::Instance,
     swapchain_loader: ash::khr::swapchain::Device,
     /// debug messenger, destroyed with the instance (leaking it makes VVL
     /// flag vkDestroyInstance: child objects must be destroyed first)
     debug_messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    /// device objects a failed owner could not release safely (see [`Retained`]);
+    /// destroyed right before the device
+    retained: std::sync::Mutex<Vec<Retained>>,
 }
 
 /// Debug utils callback: validation messages go to the log file.
@@ -57,14 +89,12 @@ impl GfxContext {
         // VK_LAYER_* env vars: VK_LAYER_VALIDATE_SYNC,
         // VK_LAYER_VALIDATE_BEST_PRACTICES, VK_LAYER_GPUAV_ENABLE —
         // see vvl/README-validation.md.
-        let validate = ["VALIDATE", "BMSNT_VALIDATE"]
-            .iter()
-            .any(|k| {
-                std::env::var(k).map(|v| {
-                    let v = v.trim().to_ascii_lowercase();
-                    v == "1" || v == "true"
-                }) == Ok(true)
-            });
+        let validate = ["VALIDATE", "BMSNT_VALIDATE"].iter().any(|k| {
+            std::env::var(k).map(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                v == "1" || v == "true"
+            }) == Ok(true)
+        });
         let mut debug_messenger: Option<(
             ash::ext::debug_utils::Instance,
             vk::DebugUtilsMessengerEXT,
@@ -171,7 +201,7 @@ impl GfxContext {
         if devices.is_empty() {
             return Err(anyhow!("no physical devices"));
         }
-        let mut chosen: Option<(vk::PhysicalDevice, u32, u32)> = None;
+        let mut chosen: Option<(vk::PhysicalDevice, u32)> = None;
         for pd in &devices {
             let props = instance.get_physical_device_properties(*pd);
             let families = instance
@@ -194,7 +224,7 @@ impl GfxContext {
                         "device: {} (queue family {idx})",
                         CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy()
                     );
-                    chosen = Some((*pd, idx as u32, qf.queue_count));
+                    chosen = Some((*pd, idx as u32));
                     break;
                 }
             }
@@ -202,12 +232,12 @@ impl GfxContext {
                 break;
             }
         }
-        let (pdevice, qfi, family_queue_count) =
+        let (pdevice, qfi) =
             chosen.ok_or_else(|| anyhow!("no device with graphics+present queue"))?;
-        // two queues of the same family: main submit + off-thread present
-        let queue_count = family_queue_count.min(2);
+        // one queue of the frame family: submit and present run on it
+        let queue_count = 1u32;
 
-        let queue_priorities = [1.0f32, 1.0f32];
+        let queue_priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo {
             queue_family_index: qfi,
             queue_count,
@@ -233,7 +263,6 @@ impl GfxContext {
             .create_device(pdevice, &dev_info, None)
             .map_err(|e| anyhow!("create_device: {e:?}"))?;
         let queue = device.get_device_queue(qfi, 0);
-        let present_queue = (queue_count > 1).then(|| device.get_device_queue(qfi, 1));
         let swapchain_loader = ash::khr::swapchain::Device::load(&instance, &device);
 
         Ok(Self {
@@ -245,15 +274,82 @@ impl GfxContext {
             queue_family: qfi,
             queue,
             queue_count,
-            present_queue,
             surface_instance,
             swapchain_loader,
             debug_messenger,
+            retained: std::sync::Mutex::new(Vec::new()),
         })
     }
 
     pub fn device(&self) -> &ash::Device {
         &self.device
+    }
+
+    /// Park a device object that cannot be released yet: the device may still
+    /// reference it. It is destroyed right before the `VkDevice`.
+    #[cfg_attr(not(feature = "profiling"), allow(dead_code))]
+    pub(crate) fn retain(&self, r: Retained) {
+        // a poisoned lock still guards a valid Vec (a panic cannot leave a
+        // half-pushed element), so recover it: dropping the object here would
+        // lose the handle the whole mechanism exists to keep
+        let mut parked = match self.retained.lock() {
+            Ok(v) => v,
+            Err(poisoned) => {
+                crate::elog!("retained: lock poisoned, recovering the list");
+                poisoned.into_inner()
+            }
+        };
+        parked.push(r);
+    }
+
+    /// Destroy the parked objects, using the device that owns them.
+    ///
+    /// Call after `vkDeviceWaitIdle`: on success nothing references them any
+    /// more. If the device is lost the in-use requirement no longer applies
+    /// (the spec treats `VK_ERROR_DEVICE_LOST` as success when judging whether
+    /// resources are in use), and `VUID-vkDestroyDevice-device-05137` still
+    /// forbids leaving them behind.
+    unsafe fn destroy_retained(&self) {
+        // even a poisoned list is drained: every parked handle must reach an
+        // explicit destroy, or VUID-vkDestroyDevice-device-05137 is violated
+        let mut parked = match self.retained.lock() {
+            Ok(mut v) => std::mem::take(&mut *v),
+            Err(poisoned) => {
+                crate::elog!("retained: lock poisoned, draining anyway");
+                std::mem::take(&mut *poisoned.into_inner())
+            }
+        };
+        for r in parked.drain(..) {
+            r.destroy(&self.device);
+        }
+    }
+
+    /// `Ok` when the device can be considered idle for teardown purposes.
+    ///
+    /// `VK_ERROR_DEVICE_LOST` counts as idle: the spec equates it with
+    /// `VK_SUCCESS` when judging whether resources are still in use by the
+    /// device. Every other result means the wait did not complete, so nothing
+    /// may be destroyed yet.
+    /// The one teardown decision: confirm the device may be torn down.
+    ///
+    /// `Ok` on `VK_SUCCESS` or `VK_ERROR_DEVICE_LOST` (the spec equates the
+    /// latter with success when judging whether resources are still in use).
+    /// Any other result means the wait did not complete: **no** device-level
+    /// object may be destroyed afterwards, so callers must stop.
+    ///
+    /// # Safety
+    ///
+    /// Calls Vulkan on the context's device; `self` must hold a live,
+    /// not-yet-destroyed `GfxContext`.
+    pub unsafe fn confirm_idle(&self) -> Result<()> {
+        Self::device_idle(&self.device)
+    }
+
+    unsafe fn device_idle(device: &ash::Device) -> Result<()> {
+        match device.device_wait_idle() {
+            Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => Ok(()),
+            Err(e) => Err(anyhow!("device not idle: {e:?}")),
+        }
     }
 
     pub fn instance(&self) -> &Instance {
@@ -262,11 +358,6 @@ impl GfxContext {
 
     pub fn surface(&self) -> vk::SurfaceKHR {
         self.surface
-    }
-
-    /// Second queue of the frame family (present thread), when available.
-    pub fn present_queue(&self) -> Option<vk::Queue> {
-        self.present_queue
     }
 
     pub fn surface_instance(&self) -> &ash::khr::surface::Instance {
@@ -282,25 +373,46 @@ impl GfxContext {
     /// All device-level objects (swapchain, renderer resources, fences) must
     /// be destroyed before and rebuilt after this call.
     pub unsafe fn recreate_device(&mut self) -> Result<()> {
-        crate::elog!("recreate_device: destroy old");
-        self.device.destroy_device(None);
+        // nothing may be destroyed unless the old device is confirmed idle;
+        // on any other failure the old device and every parked object stay
+        // alive and the caller gets the error
+        Self::device_idle(&self.device)?;
+        // Build the replacement BEFORE destroying the old device: a failure
+        // here used to leave `self.device` holding a destroyed handle, so every
+        // later call (and the teardown) operated on dead state. Two devices
+        // exist for a moment; one extra handle is far below any driver limit.
         crate::elog!("recreate_device: create new");
-        let device = Self::create_device_for(&self.instance, self.pdevice, self.queue_family, self.queue_count)?;
-        self.queue = device.get_device_queue(self.queue_family, 0);
-        self.present_queue = (self.queue_count > 1)
-            .then(|| device.get_device_queue(self.queue_family, 1));
-        self.swapchain_loader = ash::khr::swapchain::Device::load(&self.instance, &device);
+        let device = Self::create_device_for(
+            &self.instance,
+            self.pdevice,
+            self.queue_family,
+            self.queue_count,
+        )?;
+        let queue = device.get_device_queue(self.queue_family, 0);
+        let swapchain_loader = ash::khr::swapchain::Device::load(&self.instance, &device);
+
+        crate::elog!("recreate_device: destroy old");
+        self.destroy_retained();
+        self.device.destroy_device(None);
+
         self.device = device;
+        self.queue = queue;
+        self.swapchain_loader = swapchain_loader;
         crate::elog!("device recreated");
         Ok(())
     }
 
-    /// Full teardown: device -> surface -> instance. Call after everything
-    /// else (renderer/swapchain/frames) is destroyed and idle.
+    /// Full teardown: parked objects -> device -> surface -> instance. Call
+    /// after everything else (renderer/swapchain/frames) is destroyed.
+    ///
+    /// No idle check happens here: teardown confirms the device once through
+    /// [`Self::confirm_idle`] and only then destroys anything, device-level
+    /// children included.
     pub unsafe fn destroy(mut self) {
         if let Some((dbg, messenger)) = self.debug_messenger.take() {
             dbg.destroy_debug_utils_messenger(messenger, None);
         }
+        self.destroy_retained();
         self.device.destroy_device(None);
         (self.surface_instance.fp().destroy_surface_khr)(
             self.instance.handle(),

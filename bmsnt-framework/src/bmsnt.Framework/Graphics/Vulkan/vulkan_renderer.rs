@@ -60,8 +60,57 @@ pub struct Renderer {
     gpu: Option<super::gpu_timing::GpuTiming>,
 }
 
+/// Unmap only real mappings: unlike the `vkDestroy*`/`vkFree*` commands,
+/// `vkUnmapMemory` does NOT accept `VK_NULL_HANDLE` (VUID-vkUnmapMemory-memory-parameter)
+/// — the driver dereferences it. Inert ("empty") structures hold null handles.
+pub(crate) unsafe fn unmap_if_present(device: &ash::Device, mem: vk::DeviceMemory) {
+    if mem != vk::DeviceMemory::null() {
+        device.unmap_memory(mem);
+    }
+}
+
 /// Bytes of one per-image vertex region.
 const VERTEX_REGION_BYTES: u64 = (MAX_VERTS * std::mem::size_of::<Vertex>()) as u64;
+
+/// Failure of a frame-path Vulkan call.
+///
+/// `DeviceLost` is the one failure the caller can act on: a fullscreen switch
+/// reports it from arbitrary calls (fence waits included), and the frame loop
+/// must route it into the device rebuild instead of ending the run. Everything
+/// else ends the frame with an error, as before.
+#[derive(Debug)]
+pub enum FrameError {
+    DeviceLost,
+    Other(anyhow::Error),
+}
+
+impl FrameError {
+    /// Classify one Vulkan result of a frame-path call.
+    pub fn from_vk(what: &'static str, r: vk::Result) -> Self {
+        if r == vk::Result::ERROR_DEVICE_LOST {
+            Self::DeviceLost
+        } else {
+            Self::Other(anyhow!("{what}: {r:?}"))
+        }
+    }
+}
+
+impl From<anyhow::Error> for FrameError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl std::fmt::Display for FrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DeviceLost => f.write_str("device lost"),
+            Self::Other(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for FrameError {}
 
 /// Validate that region `img_idx` of `regions` regions of `region_bytes`
 /// each lies fully inside a `buf_bytes` allocation. Called before ANY
@@ -170,9 +219,13 @@ impl Renderer {
         let vert_mod = device
             .create_shader_module(&sm_info, None)
             .map_err(|e| anyhow!("vert shader: {e:?}"))?;
-        let frag_mod = device
-            .create_shader_module(&sm_info, None)
-            .map_err(|e| anyhow!("frag shader: {e:?}"))?;
+        let frag_mod = match device.create_shader_module(&sm_info, None) {
+            Ok(m) => m,
+            Err(e) => {
+                device.destroy_shader_module(vert_mod, None);
+                return Err(anyhow!("frag shader: {e:?}"));
+            }
+        };
 
         let vert_name = c"vs_main".as_ptr();
         let frag_name = c"fs_main".as_ptr();
@@ -252,9 +305,15 @@ impl Renderer {
             p_dynamic_states: dynamic.as_ptr(),
             ..Default::default()
         };
-        let layout = device
-            .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
-            .map_err(|e| anyhow!("pipeline layout: {e:?}"))?;
+        let layout =
+            match device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None) {
+                Ok(l) => l,
+                Err(e) => {
+                    device.destroy_shader_module(frag_mod, None);
+                    device.destroy_shader_module(vert_mod, None);
+                    return Err(anyhow!("pipeline layout: {e:?}"));
+                }
+            };
 
         // dynamic rendering: color attachment formats via p_next
         let mut rendering_create = vk::PipelineRenderingCreateInfo {
@@ -276,9 +335,19 @@ impl Renderer {
             p_next: &mut rendering_create as *mut _ as *const c_void,
             ..Default::default()
         };
-        let pipelines = device
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
-            .map_err(|e| anyhow!("create_graphics_pipelines: {e:?}"))?;
+        let pipelines = match device.create_graphics_pipelines(
+            vk::PipelineCache::null(),
+            &[pipeline_info],
+            None,
+        ) {
+            Ok(p) => p,
+            Err((_, e)) => {
+                device.destroy_pipeline_layout(layout, None);
+                device.destroy_shader_module(frag_mod, None);
+                device.destroy_shader_module(vert_mod, None);
+                return Err(anyhow!("create_graphics_pipelines: {e:?}"));
+            }
+        };
         let pipeline = pipelines[0];
 
         // --- command pool ---
@@ -287,16 +356,33 @@ impl Renderer {
             flags: vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
             ..Default::default()
         };
-        let cmd_pool = device
-            .create_command_pool(&cp_info, None)
-            .map_err(|e| anyhow!("cmd pool: {e:?}"))?;
+        let cmd_pool = match device.create_command_pool(&cp_info, None) {
+            Ok(p) => p,
+            Err(e) => {
+                device.destroy_pipeline(pipeline, None);
+                device.destroy_pipeline_layout(layout, None);
+                device.destroy_shader_module(frag_mod, None);
+                device.destroy_shader_module(vert_mod, None);
+                return Err(anyhow!("cmd pool: {e:?}"));
+            }
+        };
 
         // --- host-visible vertex buffer: one region per swapchain image ---
         let mem_props = ctx
             .instance()
             .get_physical_device_memory_properties(ctx.pdevice);
         let (vbuf, vmem, vmap, vbuf_bytes) =
-            unsafe { alloc_vertex_regions(device, &mem_props, region_count)? };
+            match unsafe { alloc_vertex_regions(device, &mem_props, region_count) } {
+                Ok(v) => v,
+                Err(e) => {
+                    device.destroy_command_pool(cmd_pool, None);
+                    device.destroy_pipeline(pipeline, None);
+                    device.destroy_pipeline_layout(layout, None);
+                    device.destroy_shader_module(frag_mod, None);
+                    device.destroy_shader_module(vert_mod, None);
+                    return Err(e);
+                }
+            };
 
         // Tracy GPU timing: one-time clock calibration (includes a single
         // wait-idle BEFORE the frame loop); on failure it is logged and the
@@ -340,70 +426,97 @@ impl Renderer {
         })
     }
 
+    /// Inert value: no Vulkan resources, so `destroy()` on it does nothing.
+    /// Used when a stack has been torn down but the owning struct still exists.
+    pub fn empty() -> Self {
+        Self {
+            cmd_pool: vk::CommandPool::null(),
+            pipeline: vk::Pipeline::null(),
+            layout: vk::PipelineLayout::null(),
+            vert_mod: vk::ShaderModule::null(),
+            frag_mod: vk::ShaderModule::null(),
+            vbuf: vk::Buffer::null(),
+            vmem: vk::DeviceMemory::null(),
+            vmap: ptr::null_mut(),
+            vert_regions: 0,
+            vbuf_bytes: 0,
+            verts: Vec::new(),
+            views: Vec::new(),
+            cmds: Vec::new(),
+            img_fences: Vec::new(),
+            cb_dirty: Vec::new(),
+            viewport: vk::Viewport::default(),
+            scissor: vk::Rect2D::default(),
+            images: Vec::new(),
+            shot_buf: vk::Buffer::null(),
+            shot_mem: vk::DeviceMemory::null(),
+            shot_map: ptr::null_mut(),
+            shot_extent: vk::Extent2D::default(),
+            shot_pending: false,
+            shot_ready: false,
+            #[cfg(feature = "profiling")]
+            gpu: None,
+        }
+    }
+
     /// Swapchain-dependent objects: views, command buffers, viewport/scissor.
     /// Called on creation and on every recreation.
+    ///
+    /// Transactional: the replacement generation is built first and the old
+    /// one is retired only once every new object exists. A failure at any step
+    /// frees just the partial replacement and leaves the renderer fully usable
+    /// — previously the old fences/views were destroyed first, so a failure
+    /// halfway left fewer fences than images (`image_fence` then indexed out
+    /// of bounds).
     pub unsafe fn create_swapchain_objects(
         &mut self,
         ctx: &GfxContext,
         sc: &Swapchain,
     ) -> Result<()> {
         let device = ctx.device();
-        // reset-able command buffers: one per image
-        if !self.cmds.is_empty() {
-            device.free_command_buffers(self.cmd_pool, &self.cmds);
-            self.cmds.clear();
-        }
+        let image_count = sc.image_count();
+
+        // --- 1. reset-able command buffers: one per image ---
         let cb_alloc = vk::CommandBufferAllocateInfo {
             command_pool: self.cmd_pool,
             level: vk::CommandBufferLevel::PRIMARY,
-            command_buffer_count: sc.image_count() as u32,
+            command_buffer_count: image_count as u32,
             ..Default::default()
         };
-        self.cmds = device
+        let new_cmds = device
             .allocate_command_buffers(&cb_alloc)
             .map_err(|e| anyhow!("allocate cmds: {e:?}"))?;
-        self.cb_dirty = vec![true; sc.image_count()];
-        // per-image GPU timing pools (feature "profiling")
-        #[cfg(feature = "profiling")]
-        {
-            let mem_props = ctx
-                .instance()
-                .get_physical_device_memory_properties(ctx.pdevice);
-            if let Some(g) = self.gpu.as_mut() {
-                g.create_image_timers(device, &mem_props, sc.image_count())
-                    .map_err(|e| anyhow!("gpu timers: {e}"))?;
+
+        // --- 2. per-image fences, created SIGNALED (an image's first record
+        // has no previous submit to wait for) ---
+        let fence_info = vk::FenceCreateInfo {
+            flags: vk::FenceCreateFlags::SIGNALED,
+            ..Default::default()
+        };
+        let mut new_fences: Vec<vk::Fence> = Vec::with_capacity(image_count);
+        for _ in 0..image_count {
+            match device.create_fence(&fence_info, None) {
+                Ok(f) => new_fences.push(f),
+                Err(e) => {
+                    for f in new_fences.drain(..) {
+                        device.destroy_fence(f, None);
+                    }
+                    device.free_command_buffers(self.cmd_pool, &new_cmds);
+                    return Err(anyhow!("img fence: {e:?}"));
+                }
             }
         }
-        // per-image fences, created SIGNALED (an image's first record has no
-        // previous submit to wait for)
-        for old in self.img_fences.drain(..) {
-            device.destroy_fence(old, None);
-        }
-        for _ in 0..sc.image_count() {
-            let f = device
-                .create_fence(
-                    &vk::FenceCreateInfo {
-                        flags: vk::FenceCreateFlags::SIGNALED,
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .map_err(|e| anyhow!("img fence: {e:?}"))?;
-            self.img_fences.push(f);
-        }
 
-        for old in self.views.drain(..) {
-            device.destroy_image_view(old, None);
-        }
-
+        // --- 3. one view per swapchain image ---
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let mut new_views: Vec<vk::ImageView> = Vec::with_capacity(image_count);
         for img in &sc.images {
-            let range = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
             let iv_info = vk::ImageViewCreateInfo {
                 image: *img,
                 view_type: vk::ImageViewType::TYPE_2D,
@@ -411,11 +524,56 @@ impl Renderer {
                 subresource_range: range,
                 ..Default::default()
             };
-            let view = device
-                .create_image_view(&iv_info, None)
-                .map_err(|e| anyhow!("image view: {e:?}"))?;
-            self.views.push(view);
+            match device.create_image_view(&iv_info, None) {
+                Ok(v) => new_views.push(v),
+                Err(e) => {
+                    for v in new_views.drain(..) {
+                        device.destroy_image_view(v, None);
+                    }
+                    for f in new_fences.drain(..) {
+                        device.destroy_fence(f, None);
+                    }
+                    device.free_command_buffers(self.cmd_pool, &new_cmds);
+                    return Err(anyhow!("image view: {e:?}"));
+                }
+            }
         }
+
+        // --- 4. per-image GPU timing pools (feature "profiling"): also
+        // transactional, so a failure keeps the old timers ---
+        #[cfg(feature = "profiling")]
+        {
+            let mem_props = ctx
+                .instance()
+                .get_physical_device_memory_properties(ctx.pdevice);
+            if let Some(g) = self.gpu.as_mut() {
+                if let Err(e) = g.create_image_timers(device, &mem_props, image_count) {
+                    for v in new_views.drain(..) {
+                        device.destroy_image_view(v, None);
+                    }
+                    for f in new_fences.drain(..) {
+                        device.destroy_fence(f, None);
+                    }
+                    device.free_command_buffers(self.cmd_pool, &new_cmds);
+                    return Err(anyhow!("gpu timers: {e}"));
+                }
+            }
+        }
+
+        // --- 5. the replacement is complete: retire the old generation ---
+        if !self.cmds.is_empty() {
+            device.free_command_buffers(self.cmd_pool, &self.cmds);
+        }
+        for f in self.img_fences.drain(..) {
+            device.destroy_fence(f, None);
+        }
+        for v in self.views.drain(..) {
+            device.destroy_image_view(v, None);
+        }
+        self.cmds = new_cmds;
+        self.cb_dirty = vec![true; image_count];
+        self.img_fences = new_fences;
+        self.views = new_views;
 
         self.viewport = vk::Viewport {
             x: 0.0,
@@ -603,7 +761,7 @@ impl Renderer {
         }
         self.images.clear();
         if self.shot_buf != vk::Buffer::null() {
-            device.unmap_memory(self.shot_mem);
+            unmap_if_present(device, self.shot_mem);
             device.destroy_buffer(self.shot_buf, None);
             device.free_memory(self.shot_mem, None);
             self.shot_buf = vk::Buffer::null();
@@ -729,10 +887,14 @@ impl Renderer {
     /// completed. MUST be called every frame before the record-or-reuse path:
     /// skipped-record frames still resubmit the cached CB, and IMMEDIATE
     /// present does not throttle acquire, so the GPU may lag several frames.
-    pub unsafe fn ensure_image_idle(&self, device: &ash::Device, img_idx: usize) -> Result<()> {
+    pub unsafe fn ensure_image_idle(
+        &self,
+        device: &ash::Device,
+        img_idx: usize,
+    ) -> Result<(), FrameError> {
         device
             .wait_for_fences(&[self.img_fences[img_idx]], true, 2_000_000_000)
-            .map_err(|e| anyhow!("img cb fence wait: {e:?}"))
+            .map_err(|r| FrameError::from_vk("img cb fence wait", r))
     }
 
     /// Number of per-image vertex regions the mapped allocation covers.
@@ -784,7 +946,11 @@ impl Renderer {
 
     /// Record the image's command buffer (if dirty). `slot` — this frame's
     /// ring slot. Without sprites (text-only frames).
-    pub unsafe fn record(&mut self, device: &ash::Device, img_idx: usize) -> Result<()> {
+    pub unsafe fn record(
+        &mut self,
+        device: &ash::Device,
+        img_idx: usize,
+    ) -> Result<(), FrameError> {
         self.record_frame(device, img_idx, None)
     }
 
@@ -794,9 +960,9 @@ impl Renderer {
         device: &ash::Device,
         img_idx: usize,
         sprites: Option<&SpriteBatcher>,
-    ) -> Result<()> {
+    ) -> Result<(), FrameError> {
         if img_idx >= self.cmds.len() {
-            return Err(anyhow!("record: img_idx out of range"));
+            return Err(FrameError::Other(anyhow!("record: img_idx out of range")));
         }
         check_region_index(
             img_idx,
@@ -808,12 +974,13 @@ impl Renderer {
         // the image's fence was already waited on by ensure_image_idle this
         // frame (including skipped-record frames) — reset/record is safe here
         let cmd = self.cmds[img_idx];
+        // a lost device must reach the rebuild path, not abort the process
         device
             .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
-            .expect("reset cmd");
+            .map_err(|r| FrameError::from_vk("reset cmd", r))?;
         device
             .begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())
-            .expect("begin cmd");
+            .map_err(|r| FrameError::from_vk("begin cmd", r))?;
         // GPU timing: reset queries + frame-start timestamp (feature "profiling")
         #[cfg(feature = "profiling")]
         if let Some(g) = self.gpu.as_mut() {
@@ -1025,14 +1192,16 @@ impl Renderer {
         if let Some(g) = self.gpu.as_mut() {
             g.record_end(device, cmd, img_idx, sprites.is_some());
         }
-        device.end_command_buffer(cmd).expect("end cmd");
+        device
+            .end_command_buffer(cmd)
+            .map_err(|r| FrameError::from_vk("end cmd", r))?;
         Ok(())
     }
 
     pub unsafe fn destroy(&mut self, device: &ash::Device) {
         self.destroy_swapchain_objects(device);
         // unmap, then destroy the buffer (releases the memory binding), then free
-        device.unmap_memory(self.vmem);
+        unmap_if_present(device, self.vmem);
         device.destroy_buffer(self.vbuf, None);
         device.free_memory(self.vmem, None);
         device.destroy_command_pool(self.cmd_pool, None);
@@ -1091,9 +1260,39 @@ fn adler32(data: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::check_region_index;
+    use super::{check_region_index, FrameError};
+    use ash::vk;
 
     const RB: u64 = 100;
+
+    #[test]
+    fn device_lost_is_classified_for_recovery() {
+        // the frame loop routes exactly this variant into full_rebuild
+        assert!(matches!(
+            FrameError::from_vk("reset cmd", vk::Result::ERROR_DEVICE_LOST),
+            FrameError::DeviceLost
+        ));
+    }
+
+    #[test]
+    fn other_results_stay_frame_errors() {
+        for r in [
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            vk::Result::ERROR_UNKNOWN,
+        ] {
+            let e = FrameError::from_vk("begin cmd", r);
+            assert!(!matches!(e, FrameError::DeviceLost));
+            assert!(e.to_string().contains("begin cmd"));
+        }
+    }
+
+    #[test]
+    fn anyhow_converts_to_other() {
+        let e: FrameError = anyhow::anyhow!("boom").into();
+        assert!(matches!(e, FrameError::Other(_)));
+        assert_eq!(e.to_string(), "boom");
+    }
 
     #[test]
     fn region_index_bounds() {

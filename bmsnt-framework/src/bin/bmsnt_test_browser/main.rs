@@ -28,8 +28,7 @@ fn main() -> Result<()> {
     // BMSNT_AFFINITY=<hex mask> pins the main thread, e.g. BMSNT_AFFINITY=FC
     // = cores 2..7 — keeps it away from core 0 where dxgkrnl DPCs land.
     if let Ok(mask) = std::env::var("BMSNT_AFFINITY") {
-        let mask = usize::from_str_radix(mask.trim().trim_start_matches("0x"), 16)
-            .unwrap_or(0);
+        let mask = usize::from_str_radix(mask.trim().trim_start_matches("0x"), 16).unwrap_or(0);
         if mask != 0 {
             unsafe {
                 use windows_sys::Win32::System::Threading::{
