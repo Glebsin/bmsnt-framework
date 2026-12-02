@@ -1,11 +1,17 @@
 //! bmsnt-framework engine library root.
 //!
-//! Layout (component style): `Graphics` (Vulkan backend, sprites,
-//! primitives), `Input`, `Logging`, `Platform` (SDL3 window), `Statistics`,
-//! `Text`, `Testing` (the test browser lives inside the framework). The
+//! Layout (component style): `Audio` (WASAPI output, mixer, decoding, PCM
+//! cache), `Bms` (chart parsing and keysound scheduling), `Graphics` (Vulkan
+//! backend, sprites, primitives), `Input`, `Logging`, `Platform` (SDL3 window),
+//! `Statistics`, `Text`, `Testing` (the test browser lives inside the
+//! framework). The
 //! PascalCase folder name needs explicit `#[path]` attributes — Rust module
 //! identifiers cannot contain a dot.
 
+#[path = "Audio/audio.rs"]
+pub mod audio;
+#[path = "Bms/bms.rs"]
+pub mod bms;
 #[path = "Graphics/graphics.rs"]
 pub mod graphics;
 #[path = "Input/mod.rs"]

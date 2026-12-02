@@ -22,7 +22,7 @@ use crate::text::MAX_VERTS;
 
 use crate::graphics::primitives::Rect;
 use crate::testing::design_palette::{ACTIONS_W, DESIGN_H, DESIGN_W, SIDEBAR_W, TOP_BAR_H};
-use crate::testing::scenes::{KeyCombinationScreen, SpriteBatchScreen};
+use crate::testing::scenes::{AudioPlayerScreen, KeyCombinationScreen, SpriteBatchScreen};
 use crate::testing::test_scene::TestCase;
 use crate::testing::ui;
 use crate::testing::ui::{Layout, UiState};
@@ -165,6 +165,7 @@ impl Game {
         );
 
         let screens: Vec<Box<dyn TestCase>> = vec![
+            Box::new(AudioPlayerScreen::new()),
             Box::new(SpriteBatchScreen::new()),
             Box::new(KeyCombinationScreen::new()),
         ];
@@ -1119,19 +1120,20 @@ impl Game {
         // then destroyed their device (VUID-vkDestroyDevice-device-05137).
         crate::elog!("rebuild_stack: frames");
         let frames = FramesInFlight::new(device, fif)?;
-        crate::elog!("rebuild_stack: sprites");
-        let mut sprites = match SpriteBatcher::new(&self.ctx, fif) {
+        // the swapchain comes first: its colour format feeds the pipelines
+        crate::elog!("rebuild_stack: swapchain");
+        let swapchain = match Swapchain::new(&self.ctx) {
             Ok(s) => s,
             Err(e) => {
                 frames.destroy(device);
                 return Err(e);
             }
         };
-        crate::elog!("rebuild_stack: swapchain");
-        let swapchain = match Swapchain::new(&self.ctx) {
+        crate::elog!("rebuild_stack: sprites");
+        let mut sprites = match SpriteBatcher::new(&self.ctx, fif) {
             Ok(s) => s,
             Err(e) => {
-                sprites.destroy(device);
+                swapchain.destroy(device);
                 frames.destroy(device);
                 return Err(e);
             }

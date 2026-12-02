@@ -13,6 +13,21 @@ sdl3-sys = { version = "0.7.3", default-features = false, features = [
     "sdl-video",
     "sdl-joystick",
 ] }
+# WASAPI needs the COM interface wrappers (IAudioClient3, IAudioClock,
+# IMMNotificationClient); windows-sys exposes none of them.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Devices_FunctionDiscovery",
+] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
@@ -20,8 +35,21 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+symphonia = { version = "0.6.1", features = ["ogg", "vorbis", "wav", "pcm", "mp3", "flac"] }
+
+[[bin]]
+name = "bmsnt_test_browser"
+path = "src/bin/bmsnt_test_browser/main.rs"
+
+# Diagnostic tool for the audio subsystem: built only on demand with
+# `cargo build --features audio-probe`, never by a plain build.
+[[bin]]
+name = "bmsnt_audio_probe"
+path = "src/bin/bmsnt_audio_probe/main.rs"
+required-features = ["audio-probe"]
 
 [features]
+audio-probe = []
 # Tracy profiler integration (CPU zones + frame markers). The build without
 # this feature is bit-for-bit the same as before; with it, the Tracy GUI
 # (https://github.com/wolfpld/tracy) receives frame data over the local port.
