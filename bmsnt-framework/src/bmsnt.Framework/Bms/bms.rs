@@ -69,6 +69,20 @@ pub struct KeysoundEvent {
     pub position: f64,
 }
 
+/// One held note: the head sounds at `start` and is cut at `end`, which is how
+/// beatoraja plays a long note — the head's sample is sliced to the note.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeldNote {
+    /// seconds from the start of the chart
+    pub start: f64,
+    /// seconds from the start of the chart, where the sample is cut
+    pub end: f64,
+    /// BMS channel of the head
+    pub channel: u8,
+    /// `#WAVxx` id at the head
+    pub sound: u32,
+}
+
 /// A parsed chart.
 #[derive(Debug, Default)]
 pub struct BmsChart {
@@ -92,6 +106,9 @@ pub struct BmsChart {
     /// Hits on long-note channels, in chart order. Parsed but deliberately not
     /// scheduled: their entries bracket a held note, they are not one-shots.
     pub long_notes: Vec<KeysoundEvent>,
+    /// Held notes with their spans, in chart order — scheduled as one voice per
+    /// head, cut at the tail
+    pub held: Vec<HeldNote>,
     /// inline BPM changes (channel `03`) found in the chart — the count is what
     /// was *parsed*; `applied_bpm_refs` counts the `#BPMxx` references from
     /// channel `08` that the timeline resolved
@@ -263,6 +280,9 @@ impl BmsChart {
         let mut measure_start = 0.0f64;
         let mut events = Vec::new();
         let mut held: Vec<KeysoundEvent> = Vec::new();
+        // every long-note hit with its absolute time, paired per channel after
+        // the walk: consecutive heads/tails in one lane bracket a held note
+        let mut ln_hits: Vec<(f64, u8, u32)> = Vec::new();
         let mut applied_stops = 0usize;
         let mut applied_bpm_refs = 0usize;
 
@@ -374,8 +394,10 @@ impl BmsChart {
             if let Some(channels) = long_notes.remove(&measure) {
                 for (channel, hits) in channels {
                     for (position, sound) in hits {
+                        let time = time_at(position);
+                        ln_hits.push((time, channel, sound));
                         held.push(KeysoundEvent {
-                            time: time_at(position),
+                            time,
                             measure,
                             channel,
                             sound,
@@ -393,6 +415,36 @@ impl BmsChart {
 
         chart.applied_stops = applied_stops;
         chart.applied_bpm_refs = applied_bpm_refs;
+
+        // pair consecutive hits inside each lane: (head, tail), (head, tail)…
+        ln_hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut lanes: HashMap<u8, Vec<(f64, u32)>> = HashMap::new();
+        for (time, channel, sound) in ln_hits {
+            lanes.entry(channel).or_default().push((time, sound));
+        }
+        let mut spans: Vec<HeldNote> = Vec::new();
+        for (channel, hits) in lanes {
+            let mut i = 0;
+            while i + 1 < hits.len() {
+                let (start, sound) = hits[i];
+                let (end, _) = hits[i + 1];
+                if end > start {
+                    spans.push(HeldNote {
+                        start,
+                        end,
+                        channel,
+                        sound,
+                    });
+                }
+                i += 2;
+            }
+        }
+        spans.sort_by(|a, b| {
+            a.start
+                .partial_cmp(&b.start)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        chart.held = spans;
 
         events.sort_by(|a, b| {
             a.time
@@ -475,6 +527,7 @@ impl BmsSong {
             };
             out.push(Scheduled {
                 at_frame: (event.time * rate).round() as u64,
+                until: None,
                 cmd: Cmd::Start(StartCmd {
                     sound_id: event.sound as u64,
                     event_id: 0,
@@ -486,9 +539,33 @@ impl BmsSong {
                     gain: 1.0,
                     pcm: sound.slot,
                     at_frame: None,
+                    from_frame: 0,
+                    until_frame: None,
                 }),
             });
         }
+        // held notes: one voice per head, cut at the tail
+        for span in &self.chart.held {
+            let Some(sound) = self.cache.get(&format!("{:02X}", span.sound)) else {
+                continue;
+            };
+            let at_frame = (span.start * rate).round() as u64;
+            out.push(Scheduled {
+                at_frame,
+                until: Some((span.end * rate).round() as u64),
+                cmd: Cmd::Start(StartCmd {
+                    sound_id: span.sound as u64,
+                    event_id: 0,
+                    class: Class::Keysound,
+                    gain: 1.0,
+                    pcm: sound.slot,
+                    at_frame: None,
+                    from_frame: 0,
+                    until_frame: Some((span.end * rate).round() as u64),
+                }),
+            });
+        }
+        out.sort_by_key(|s| s.at_frame);
         out
     }
 }

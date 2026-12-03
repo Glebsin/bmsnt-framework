@@ -8,6 +8,8 @@ pub mod cache;
 pub mod decode;
 #[path = "device.rs"]
 pub mod device;
+#[path = "feeder.rs"]
+pub mod feeder;
 #[path = "mixer.rs"]
 pub mod mixer;
 #[path = "pcm.rs"]
@@ -122,6 +124,7 @@ impl Engine {
     /// queued, in that order — or nothing happens at all: a full ring is
     /// refused before a table slot is reserved, so retrying on a later frame
     /// never leaks slots.
+    #[allow(clippy::too_many_arguments)]
     pub fn play(
         &mut self,
         sound_id: u64,
@@ -130,6 +133,8 @@ impl Engine {
         gain: f32,
         pcm: Arc<pcm::Pcm>,
         at_frame: Option<u64>,
+        from_frame: u64,
+        until_frame: Option<u64>,
     ) -> Result<(), PlayError> {
         let cmd = queue::StartCmd {
             sound_id,
@@ -138,6 +143,8 @@ impl Engine {
             gain,
             pcm: pcm::PcmRef(0),
             at_frame,
+            from_frame,
+            until_frame,
         };
         match self.producer.push_start(&self.output.value, pcm, cmd) {
             Ok(_) => Ok(()),
@@ -153,6 +160,7 @@ impl Engine {
     /// Queue one playback instance for a sample that is already in the table —
     /// the path live playback uses, where `SoundCache` decoded and published it
     /// long ago. No slot is reserved and nothing is decoded here.
+    #[allow(clippy::too_many_arguments)]
     pub fn play_ref(
         &mut self,
         sound_id: u64,
@@ -161,6 +169,8 @@ impl Engine {
         gain: f32,
         pcm: pcm::PcmRef,
         at_frame: Option<u64>,
+        from_frame: u64,
+        until_frame: Option<u64>,
     ) -> Result<(), PlayError> {
         let cmd = queue::StartCmd {
             sound_id,
@@ -169,6 +179,8 @@ impl Engine {
             gain,
             pcm,
             at_frame,
+            from_frame,
+            until_frame,
         };
         self.producer.push_start_ref(cmd)
     }
@@ -177,6 +189,12 @@ impl Engine {
     /// table the mixer reads.
     pub fn table(&self) -> &pcm::PcmTable {
         &self.output.value
+    }
+
+    /// A second handle to that table: the feeder thread owns the engine, while
+    /// the game thread still decodes samples into the shared table.
+    pub fn table_arc(&self) -> Arc<pcm::PcmTable> {
+        Arc::clone(&self.output.value)
     }
 
     /// Silence everything queued so far, in command order (see

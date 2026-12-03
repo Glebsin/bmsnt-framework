@@ -22,15 +22,14 @@ impl Window {
             return Err(sdl_err("SDL_Init"));
         }
         let title = CString::new(title)?;
-        // BMSNT_WINDOWED=1 keeps the window out of exclusive fullscreen, so
-        // automated checks do not take over the user's display
-        let windowed = std::env::var("BMSNT_WINDOWED").is_ok();
-        let flags_wanted = if windowed {
-            SDL_WINDOW_HIDDEN
-        } else {
-            SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIDDEN
-        };
-        let handle = SDL_CreateWindow(title.as_ptr(), w, h, flags_wanted);
+        // exclusive fullscreen is the only mode: a desktop-sized window keeps
+        // Windows in DWM composition and costs half the frame rate
+        let handle = SDL_CreateWindow(
+            title.as_ptr(),
+            w,
+            h,
+            SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIDDEN,
+        );
         if handle.is_null() {
             return Err(sdl_err("SDL_CreateWindow"));
         }
@@ -39,7 +38,7 @@ impl Window {
         if mode.is_null() {
             return Err(sdl_err("SDL_GetDesktopDisplayMode"));
         }
-        if !windowed && !SDL_SetWindowFullscreenMode(handle, mode) {
+        if !SDL_SetWindowFullscreenMode(handle, mode) {
             return Err(sdl_err("SDL_SetWindowFullscreenMode(exclusive)"));
         }
         SDL_SyncWindow(handle);

@@ -109,6 +109,8 @@ fn start(sound: u64, event: u64, pcm: PcmRef, class: Class, at: Option<u64>) -> 
         gain: 1.0,
         pcm,
         at_frame: at,
+        from_frame: 0,
+        until_frame: None,
     })
 }
 
@@ -449,6 +451,118 @@ fn pool_limit_is_never_exceeded() {
 }
 
 #[test]
+fn a_seek_mixes_the_exact_samples_a_continuous_play_would() {
+    // The proof the seek is seamless, at the mixer itself: a ramp whose sample
+    // values encode their own frame index makes any phase error audible as a
+    // numeric difference. Two voices start before the target; the seek carries
+    // them across at the offset the target lands on, and the frames after the
+    // target must come out bit-identical to the continuous mix.
+    const RATE: u32 = 48_000;
+    const TARGET: u64 = 30_000;
+    const WINDOW: usize = 2_048;
+
+    let table = PcmTable::with_capacity(8);
+    let even = table
+        .reserve()
+        .expect("slot")
+        .publish(Pcm::ramp(3 * RATE as usize, RATE));
+    let odd = table
+        .reserve()
+        .expect("slot")
+        .publish(Pcm::ramp(3 * RATE as usize, RATE));
+
+    let (mut producer, consumer) = queue::channel();
+    let mut mixer = mixer_raw(RATE, 2);
+    let starts = [(3u64, 0u64, even), (4, 10_000, odd)];
+    for (sound, at, pcm) in starts {
+        producer
+            .push_start_ref(queue::StartCmd {
+                sound_id: sound,
+                event_id: sound,
+                class: Class::Keysound,
+                gain: 1.0,
+                pcm,
+                at_frame: Some(at),
+                from_frame: 0,
+                until_frame: None,
+            })
+            .expect("room");
+    }
+
+    let mut continuous = vec![0.0f32; ((TARGET + WINDOW as u64) * 2) as usize];
+    let mut frame = 0u64;
+    while frame < TARGET + WINDOW as u64 {
+        let end = (frame + 480).min(TARGET + WINDOW as u64);
+        let slice = &mut continuous[(frame * 2) as usize..(end * 2) as usize];
+        mixer.drain_commands_budget(&consumer, &table, frame, (end - frame) as usize, usize::MAX);
+        mixer.mix(slice, frame, &table);
+        frame = end;
+    }
+
+    // the same start, then silence and the carried voices exactly on the target
+    let (mut seek_producer, seek_consumer) = queue::channel();
+    let mut seek_mixer = mixer_raw(RATE, 2);
+    for (sound, at, pcm) in starts {
+        seek_producer
+            .push_start_ref(queue::StartCmd {
+                sound_id: sound,
+                event_id: sound,
+                class: Class::Keysound,
+                gain: 1.0,
+                pcm,
+                at_frame: Some(at),
+                from_frame: 0,
+                until_frame: None,
+            })
+            .expect("room");
+    }
+    let mut seeked = vec![0.0f32; ((TARGET + WINDOW as u64) * 2) as usize];
+    let mut frame = 0u64;
+    while frame < TARGET + WINDOW as u64 {
+        if frame == TARGET {
+            seek_producer.push_silence(0).expect("room");
+            for (sound, at, pcm) in starts {
+                seek_producer
+                    .push_start_ref(queue::StartCmd {
+                        sound_id: sound,
+                        event_id: sound + 100,
+                        class: Class::Keysound,
+                        gain: 1.0,
+                        pcm,
+                        at_frame: Some(TARGET),
+                        from_frame: TARGET - at,
+                        until_frame: None,
+                    })
+                    .expect("room");
+            }
+        }
+        let end = (frame + 480).min(TARGET + WINDOW as u64);
+        let slice = &mut seeked[(frame * 2) as usize..(end * 2) as usize];
+        seek_mixer.drain_commands_budget(
+            &seek_consumer,
+            &table,
+            frame,
+            (end - frame) as usize,
+            usize::MAX,
+        );
+        seek_mixer.mix(slice, frame, &table);
+        frame = end;
+    }
+
+    let from = (TARGET * 2) as usize;
+    let window_continuous = &continuous[from..from + WINDOW * 2];
+    let window_seeked = &seeked[from..from + WINDOW * 2];
+    assert!(
+        window_continuous.iter().any(|s| s.abs() > 1e-3),
+        "the reference window is not silent, otherwise the test proves nothing"
+    );
+    assert_eq!(
+        window_continuous, window_seeked,
+        "a seek must mix exactly what a continuous play mixes at that frame"
+    );
+}
+
+#[test]
 fn rate_conversion_uses_linear_interpolation() {
     // 24 kHz source → 48 kHz device: ratio 0.5, so output frames land between
     // source frames and must be interpolated, not rounded to a neighbour
@@ -499,14 +613,17 @@ fn script() -> Vec<Scheduled> {
     vec![
         Scheduled {
             at_frame: 0,
+            until: None,
             cmd: start(1, 1, PcmRef(0), Class::Keysound, None),
         },
         Scheduled {
             at_frame: 480,
+            until: None,
             cmd: start(2, 2, PcmRef(1), Class::Keysound, None),
         },
         Scheduled {
             at_frame: 965,
+            until: None,
             cmd: Cmd::Stop { sound_id: 1 },
         },
     ]
@@ -745,12 +862,14 @@ fn offline_applies_more_commands_than_the_audio_budget() {
     for i in 0..60u64 {
         script.push(Scheduled {
             at_frame: 480,
+            until: None,
             cmd: start(i, i + 1, PcmRef(0), Class::Keysound, None),
         });
     }
     for i in 0..140u64 {
         script.push(Scheduled {
             at_frame: 480,
+            until: None,
             cmd: Cmd::Stop {
                 sound_id: 10_000 + i,
             },
@@ -758,6 +877,7 @@ fn offline_applies_more_commands_than_the_audio_budget() {
     }
     script.push(Scheduled {
         at_frame: 480,
+        until: None,
         cmd: Cmd::StopAll,
     });
 
@@ -775,11 +895,13 @@ fn offline_stop_all_lands_on_its_exact_frame() {
     let table = table_copies(&Pcm::constant(0.01, 4_000, 48_000), 60);
     let mut script: Vec<Scheduled> = vec![Scheduled {
         at_frame: 965,
+        until: None,
         cmd: Cmd::StopAll,
     }];
     for i in 0..60u64 {
         script.push(Scheduled {
             at_frame: 0,
+            until: None,
             cmd: start(i, i + 1, PcmRef(i as u32), Class::Keysound, None),
         });
     }

@@ -22,6 +22,24 @@ pub trait TestCase {
         false
     }
 
+    /// TEMP: let the harness click the bar.
+    fn seek_for_test(&mut self) {}
+
+    /// Called every loop pass while the scene is active, *including* passes that
+    /// skip rendering because the window is minimized or occluded. Anything that
+    /// must keep running in the background — audio above all — belongs here and
+    /// not in `draw`.
+    fn tick(&mut self) {}
+
+    /// Called when the scene becomes the selected one: a scene that owns a
+    /// resource starts it here, so nothing runs before the user sees it.
+    fn activate(&mut self) {}
+
+    /// Called when the scene stops being the selected one, before another
+    /// scene takes over: a scene owning audio must cut it here, not on the
+    /// next draw, which may never come.
+    fn deactivate(&mut self) {}
+
     /// The scene draws over the whole area right of the panels (no 16:9
     /// game view, no caption).
     fn full_area(&self) -> bool {

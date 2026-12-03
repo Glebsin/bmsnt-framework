@@ -61,5 +61,5 @@ pub const COL_ROW_SEL: Color = (
 pub const COL_ACCENT: Color = (0.15, 0.75, 0.60);
 pub const COL_TEXT: Color = (0.92, 0.92, 0.92);
 pub const COL_TEXT_DIM: Color = (0.55, 0.55, 0.55);
-pub const COL_GAME_BG: Color = (0.035, 0.035, 0.042);
+pub const COL_GAME_BG: Color = (0.0, 0.0, 0.0);
 pub const COL_BORDER: Color = (0.13, 0.13, 0.13);

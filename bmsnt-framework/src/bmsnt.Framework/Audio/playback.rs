@@ -108,6 +108,10 @@ pub struct Due {
     pub at_frame: u64,
     /// the event's frame is already behind the write head
     pub late: bool,
+    /// source frame to begin at inside the sample (see [`StartCmd::from_frame`])
+    pub from_frame: u64,
+    /// device frame the voice must be cut at, for a long note's tail
+    pub until_frame: Option<u64>,
     /// index of the event, for [`Playback::commit`]
     index: usize,
 }
@@ -120,15 +124,35 @@ pub trait Sink {
     /// queued before it are silenced, commands queued after it survive. This is
     /// what makes a pause unable to resurrect stale events.
     fn silence(&mut self) -> Result<(), PlayError>;
+
+    /// Length and native rate of a sample, when the sink can tell. A seek needs
+    /// it to know which voices are still sounding across the target frame.
+    fn sample_info(&self, _pcm: PcmRef) -> Option<(u64, u32)> {
+        None
+    }
 }
 
 impl Sink for super::Engine {
     fn send(&mut self, due: Due) -> Result<(), PlayError> {
-        self.play_ref(due.sound_id, 0, due.class, 1.0, due.pcm, Some(due.at_frame))
+        self.play_ref(
+            due.sound_id,
+            0,
+            due.class,
+            1.0,
+            due.pcm,
+            Some(due.at_frame),
+            due.from_frame,
+            due.until_frame,
+        )
     }
 
     fn silence(&mut self) -> Result<(), PlayError> {
         self.silence_ordered()
+    }
+
+    fn sample_info(&self, pcm: PcmRef) -> Option<(u64, u32)> {
+        let sample = self.table().get(pcm)?;
+        Some((sample.frames() as u64, sample.sample_rate))
     }
 }
 
@@ -142,6 +166,9 @@ pub struct PlaybackStats {
     pub remaining: usize,
     /// ticks where the queue was full and the event had to wait
     pub deferred: u64,
+    /// voices re-queued mid-sample by a seek, so the mix at the target matches
+    /// a continuous play
+    pub carried: u64,
 }
 
 /// # Transition table
@@ -171,9 +198,16 @@ pub struct Playback {
     chart_origin: i64,
     /// chart frame playback resumes from after a pause
     paused_frame: u64,
+    /// lowest frame this transport may report: a continuation is anchored with
+    /// a preroll lead-in, so the clock is briefly behind the parked frame and
+    /// the playhead must not step back over it
+    floor: Option<u64>,
     sample_rate: u32,
     /// one device period, used to size the preroll
     period_frames: u64,
+    /// chart frame a settled seek has to carry sounding voices across from,
+    /// consumed by the next [`Playback::pump`]
+    carry: Option<u64>,
     stats: PlaybackStats,
 }
 
@@ -183,6 +217,9 @@ struct Event {
     sound_id: u64,
     class: Class,
     pcm: PcmRef,
+    /// how long the voice may sound, in output frames (0 = the whole sample);
+    /// a long note is cut at its tail
+    len_frames: u64,
 }
 
 impl Playback {
@@ -193,8 +230,10 @@ impl Playback {
             state: State::Stopped,
             chart_origin: 0,
             paused_frame: 0,
+            floor: None,
             sample_rate,
             period_frames: 480,
+            carry: None,
             stats: PlaybackStats::default(),
         }
     }
@@ -213,6 +252,7 @@ impl Playback {
                     sound_id: start.sound_id,
                     class: start.class,
                     pcm: start.pcm,
+                    len_frames: s.until.map(|u| u.saturating_sub(s.at_frame)).unwrap_or(0),
                 }
             }));
         self.events.sort_by_key(|e| e.chart_frame);
@@ -234,6 +274,7 @@ impl Playback {
                 sound_id: *f,
                 class: Class::Keysound,
                 pcm: PcmRef(0),
+                len_frames: 0,
             })
             .collect();
         self.events.sort_by_key(|e| e.chart_frame);
@@ -260,20 +301,48 @@ impl Playback {
             .saturating_add(self.lookahead_frames())
     }
 
-    /// Played frame where chart time is 0.
-    pub fn chart_origin(&self) -> i64 {
-        self.chart_origin
+    /// Lead-in for a *continuation* (resume, play-from-here, seek): the buffer
+    /// already in flight plus one period. That is the earliest frame the mixer
+    /// can still write, so the hole a jump punches in the audio is one period
+    /// instead of the cold-start preroll's period plus the whole lookahead.
+    fn continue_lead_frames(&self, now: Now) -> u64 {
+        now.head
+            .saturating_sub(now.played)
+            .saturating_add(self.period_frames)
     }
 
-    /// Chart frame of the next event that has not been queued yet.
-    pub fn next_event_frame(&self) -> Option<u64> {
-        self.events.get(self.next).map(|e| e.chart_frame)
+    /// Chart position in frames; negative before chart time 0. A transport that
+    /// is not playing reports the frame it was parked on: the device clock keeps
+    /// running, the chart does not.
+    pub fn chart_frame(&self, played: u64) -> i64 {
+        match self.state {
+            // `stop` rewinds: the transport stands on chart time 0 until it is
+            // started again. A chart that merely *ended* stays `Paused` on its
+            // last frame instead, so the bar holds its full width there.
+            State::Stopped => 0,
+            State::Paused | State::Stopping { .. } => self.paused_frame as i64,
+            // a seek reports its destination at once: the playhead moves to the
+            // frame the user asked for instead of falling back to the old anchor
+            // while the tail drains
+            State::Seeking { target, .. } | State::SeekingPaused { target, .. } => target as i64,
+            _ => {
+                let frame = played as i64 - self.chart_origin;
+                match self.floor {
+                    // inside the preroll the clock still reads behind the frame
+                    // the transport stood on: report that frame, never an earlier
+                    Some(floor) => frame.max(floor as i64),
+                    None => frame,
+                }
+            }
+        }
     }
 
+    /// Where the transport stands.
     pub fn state(&self) -> State {
         self.state
     }
 
+    /// The counters of the last tick, plus how many events are still to come.
     pub fn stats(&self) -> PlaybackStats {
         PlaybackStats {
             remaining: self.events.len().saturating_sub(self.next),
@@ -281,13 +350,19 @@ impl Playback {
         }
     }
 
+    /// How many events the loaded chart carries.
     pub fn event_count(&self) -> usize {
         self.events.len()
     }
 
-    /// Chart position in frames; negative before chart time 0.
-    pub fn chart_frame(&self, played: u64) -> i64 {
-        played as i64 - self.chart_origin
+    /// Chart frame of the next event that has not been queued yet.
+    pub fn next_event_frame(&self) -> Option<u64> {
+        self.events.get(self.next).map(|e| e.chart_frame)
+    }
+
+    /// Played frame where chart time is 0.
+    pub fn chart_origin(&self) -> i64 {
+        self.chart_origin
     }
 
     pub fn chart_seconds(&self, played: u64) -> f64 {
@@ -306,6 +381,7 @@ impl Playback {
         self.paused_frame = 0;
         self.stats = PlaybackStats::default();
         self.chart_origin = now.played as i64 + self.preroll_frames(now) as i64;
+        self.floor = None;
         self.state = State::Playing;
     }
 
@@ -330,13 +406,44 @@ impl Playback {
         true
     }
 
+    /// Cut the sound *now* and park the transport where it is: no ordered
+    /// pause barrier and no waiting for the buffer to drain, which is what
+    /// leaving a scene needs — the sound must not outlive the scene by a
+    /// pause length. The position freezes at the frame the cut happens on, so
+    /// [`resume`](Self::resume) later continues from there.
+    pub fn stop_now(&mut self, sink: &mut impl Sink, now: Now) -> bool {
+        let frame = self.chart_frame(now.played).max(0) as u64;
+        if sink.silence().is_err() {
+            return false;
+        }
+        self.paused_frame = frame;
+        self.next = self.first_event_at(frame);
+        self.state = State::Paused;
+        true
+    }
+
+    /// Continue from the parked frame: unlike [`start`](Self::start) this keeps
+    /// the position, so a transport that was stopped or paused carries on from
+    /// where it stood. The schedule is re-anchored around that frame.
+    pub fn play_from_here(&mut self, now: Now) {
+        let frame = self.paused_frame;
+        self.chart_origin =
+            now.played as i64 + self.continue_lead_frames(now) as i64 - frame as i64;
+        self.next = self.first_event_at(frame);
+        self.carry = Some(frame);
+        self.floor = Some(frame);
+        self.state = State::Playing;
+    }
+
     /// Continue from the frame the pause settled on.
     pub fn resume(&mut self, now: Now) {
         if self.state == State::Paused {
             // same preparation as `start`, anchored on the paused position, so
             // no chart time is lost
-            self.chart_origin =
-                now.played as i64 + self.preroll_frames(now) as i64 - self.paused_frame as i64;
+            self.chart_origin = now.played as i64 + self.continue_lead_frames(now) as i64
+                - self.paused_frame as i64;
+            self.carry = Some(self.paused_frame);
+            self.floor = Some(self.paused_frame);
             self.state = State::Playing;
         }
     }
@@ -349,13 +456,18 @@ impl Playback {
             State::Pausing { barrier }
             | State::Seeking { barrier, .. }
             | State::SeekingPaused { barrier, .. } => {
+                self.rewind();
                 self.state = State::Stopping { barrier };
                 true
             }
             State::Playing | State::Paused => {
+                // a stop rewinds right away, not when the silence settles: a
+                // PLAY that arrives while the buffer is still draining must
+                // already see chart time 0 instead of the frame it was on
                 if sink.silence().is_err() {
                     return false;
                 }
+                self.rewind();
                 self.state = State::Stopping {
                     barrier: now.silence.count,
                 };
@@ -364,26 +476,38 @@ impl Playback {
         }
     }
 
-    /// Jump to a chart position. From `Playing` playback continues there, from
-    /// `Paused` the transport stays paused at the new position; from a pending
-    /// transition or from `Stopped` it is refused. New events are opened only
-    /// after the old audio is silent, so the two never overlap.
+    /// Park the transport on chart time 0: the position, the schedule cursor
+    /// and the tail that is still sounding all go back to the start.
+    fn rewind(&mut self) {
+        self.paused_frame = 0;
+        self.next = 0;
+        self.carry = None;
+        self.floor = None;
+    }
+
+    /// Jump to a chart position. Only a running transport keeps running: from
+    /// `Playing` playback continues at the target, from `Paused` or `Stopped` it
+    /// stays silent on the new position and waits for PLAY. A seek never starts
+    /// or reopens a single voice on its own.
     pub fn seek(&mut self, sink: &mut impl Sink, now: Now, chart_frame: u64) -> bool {
         match self.state {
-            State::Playing | State::Paused => {
+            State::Playing => {
                 if sink.silence().is_err() {
                     return false;
                 }
-                self.state = if self.state == State::Playing {
-                    State::Seeking {
-                        barrier: now.silence.count,
-                        target: chart_frame,
-                    }
-                } else {
-                    State::SeekingPaused {
-                        barrier: now.silence.count,
-                        target: chart_frame,
-                    }
+                self.state = State::Seeking {
+                    barrier: now.silence.count,
+                    target: chart_frame,
+                };
+                true
+            }
+            State::Paused | State::Stopped => {
+                if sink.silence().is_err() {
+                    return false;
+                }
+                self.state = State::SeekingPaused {
+                    barrier: now.silence.count,
+                    target: chart_frame,
                 };
                 true
             }
@@ -434,8 +558,10 @@ impl Playback {
                 };
                 self.paused_frame = target;
                 self.chart_origin =
-                    now.played as i64 + self.preroll_frames(now) as i64 - target as i64;
+                    now.played as i64 + self.continue_lead_frames(now) as i64 - target as i64;
                 self.next = self.first_event_at(target);
+                self.floor = Some(target);
+                self.carry = Some(target);
                 self.state = State::Playing;
             }
             State::SeekingPaused { barrier, target } => {
@@ -444,15 +570,18 @@ impl Playback {
                 };
                 self.paused_frame = target;
                 self.chart_origin =
-                    now.played as i64 + self.preroll_frames(now) as i64 - target as i64;
+                    now.played as i64 + self.continue_lead_frames(now) as i64 - target as i64;
                 self.next = self.first_event_at(target);
+                // a paused seek opens nothing: no tails are carried across, so
+                // the transport stays silent on the new frame until PLAY
+                self.carry = None;
                 self.state = State::Paused;
             }
             State::Stopping { barrier } => {
                 let Some(_) = settled(self, now, barrier) else {
                     return;
                 };
-                self.next = 0;
+                self.rewind();
                 self.state = State::Stopped;
             }
             State::Stopped | State::Playing | State::Paused => {}
@@ -487,8 +616,59 @@ impl Playback {
             // a late event plays as soon as possible instead of being dropped
             at_frame: at_frame.max(now.head),
             late,
+            from_frame: 0,
+            until_frame: (event.len_frames > 0).then(|| at_frame.max(now.head) + event.len_frames),
             index: self.next,
         })
+    }
+
+    /// Re-open the voices that a continuous play would still be sounding on
+    /// `target`: for every `#WAV` id, the newest event at or before the target
+    /// whose sample has not finished yet, started at the source frame the
+    /// target lands on. Without this a seek drops every tail that began
+    /// earlier, and the mix after the jump is thinner than the real track.
+    fn carry_across(&mut self, sink: &mut impl Sink, now: Now, target: u64) {
+        let rate = self.sample_rate.max(1);
+        let at = now.played + self.continue_lead_frames(now);
+        let mut newest: Vec<Event> = Vec::new();
+        for event in &self.events {
+            if event.chart_frame > target {
+                break;
+            }
+            match newest.iter_mut().find(|e| e.sound_id == event.sound_id) {
+                Some(slot) => *slot = *event,
+                None => newest.push(*event),
+            }
+        }
+        for event in newest {
+            let Some((frames, src_rate)) = sink.sample_info(event.pcm) else {
+                continue;
+            };
+            let ratio = if src_rate == 0 || src_rate == rate {
+                1.0
+            } else {
+                src_rate as f64 / rate as f64
+            };
+            // how far into the sample the target lies, in source frames
+            let consumed = ((target - event.chart_frame) as f64 * ratio).round() as u64;
+            if consumed >= frames {
+                continue;
+            }
+            let due = Due {
+                sound_id: event.sound_id,
+                class: event.class,
+                pcm: event.pcm,
+                at_frame: at,
+                late: false,
+                from_frame: consumed,
+                until_frame: (event.len_frames > consumed)
+                    .then(|| at + (event.len_frames - consumed)),
+                index: usize::MAX,
+            };
+            if sink.send(due).is_ok() {
+                self.stats.carried += 1;
+            }
+        }
     }
 
     /// The event was queued.
@@ -512,6 +692,9 @@ impl Playback {
     /// Queue everything that is due. A full ring leaves the cursor where it is,
     /// so the next tick retries the same event.
     pub fn pump(&mut self, sink: &mut impl Sink, now: Now) {
+        if let Some(target) = self.carry.take() {
+            self.carry_across(sink, now, target);
+        }
         while let Some(due) = self.poll(now) {
             match sink.send(due) {
                 Ok(()) => self.commit(due),

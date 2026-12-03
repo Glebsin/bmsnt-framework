@@ -164,7 +164,7 @@ impl Game {
             &[Binding::Key(sdl3_sys::everything::SDL_Scancode::F12)],
         );
 
-        let screens: Vec<Box<dyn TestCase>> = vec![
+        let mut screens: Vec<Box<dyn TestCase>> = vec![
             Box::new(AudioPlayerScreen::new()),
             Box::new(SpriteBatchScreen::new()),
             Box::new(KeyCombinationScreen::new()),
@@ -196,6 +196,8 @@ impl Game {
         }
         if let Some(i) = ui.selected_test.filter(|&i| i < screens.len()) {
             ui.expanded_folders.push(screens[i].folder());
+            // the restored scene opens exactly as it would on a click
+            screens[i].activate();
         }
 
         crate::elog!(
@@ -254,6 +256,7 @@ impl Game {
         let mut last = Instant::now();
         let mut update_acc = 0.0f64;
         let mut shot_done = false;
+        let mut seeked_once = false;
 
         // One exit path: a frame-path failure is carried out of the loop, so
         // teardown always runs, and only then returned to the caller.
@@ -276,6 +279,25 @@ impl Game {
             let _zone = tracy_client::span!("frame");
             if !frame_try!(self.poll_input()) {
                 break;
+            }
+            // TEMP: seek like a bar click at N seconds
+            if let Ok(at) = std::env::var("BMSNT_SEEK_AT") {
+                if let Ok(at) = at.parse::<u64>() {
+                    if !seeked_once
+                        && sdl3_sys::everything::SDL_GetTicks() - start_ticks >= at * 1000
+                    {
+                        seeked_once = true;
+                        if let Some(i) = self.ui.selected_test {
+                            self.screens[i].seek_for_test();
+                            crate::elog!("TEMP: seek fired at t={at}s");
+                        }
+                    }
+                }
+            }
+            // the active scene advances before any render decision is taken:
+            // a minimized window must not take its audio down with it
+            if let Some(i) = self.active_scene() {
+                self.screens[i].tick();
             }
 
             // minimized: the drawable is 0x0 — skip the whole frame and wait
@@ -872,7 +894,7 @@ impl Game {
                         break;
                     }
                 } else if row.rect.hit(mx, my) {
-                    self.ui.selected_test = row.test;
+                    self.select(row.test);
                     handled = true;
                     break;
                 }
@@ -903,7 +925,24 @@ impl Game {
             None => Rect::new(layout.game.x, layout.game.y, layout.game.w, layout.game.h),
         };
         if !handled && !clear_area.hit(mx, my) {
-            self.ui.selected_test = None;
+            self.select(None);
+        }
+    }
+
+    /// Change the selected scene, telling the old one it is being left. A scene
+    /// that owns audio cuts it here: its next draw may never run.
+    fn select(&mut self, next: Option<usize>) {
+        if self.ui.selected_test == next {
+            return;
+        }
+        if let Some(i) = self.ui.selected_test.filter(|&i| i < self.screens.len()) {
+            self.screens[i].deactivate();
+        }
+        self.ui.selected_test = next;
+        if let Some(i) = next.filter(|&i| i < self.screens.len()) {
+            self.screens[i].activate();
+        }
+        if next.is_none() {
             self.ui.running = false;
         }
     }

@@ -12,6 +12,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+mod ab;
 mod measure;
 
 use bmsnt_framework::audio::device::{self, ComApartment};
@@ -68,6 +69,32 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // `BMSNT_BMS_AB=<chart>` proves a seek lands on the continuous mix
+    if let Ok(chart) = std::env::var("BMSNT_BMS_AB") {
+        let at = std::env::var("BMSNT_AB_AT")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(60.0);
+        let window = std::env::var("BMSNT_AB_WINDOW")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(3.0);
+        return ab::run(std::path::Path::new(&chart), at, window);
+    }
+
+    // `BMSNT_BMS_PAUSE_SEEK=<chart>`: pause, seek while paused, demand silence
+    if let Ok(chart) = std::env::var("BMSNT_BMS_PAUSE_SEEK") {
+        let at = std::env::var("BMSNT_PS_PAUSE_AT")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(5.0);
+        let target = std::env::var("BMSNT_PS_TARGET")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(20.0);
+        return ab::pause_seek(std::path::Path::new(&chart), at, target);
+    }
+
     if let Ok(sample) = std::env::var("BMSNT_DECODE") {
         let pcm = bmsnt_framework::audio::decode::decode_file(std::path::Path::new(&sample))?;
         let peak = pcm.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
@@ -105,19 +132,40 @@ fn main() -> anyhow::Result<()> {
             song.chart.events.len(),
             (song.chart.last_event_time() * 1000.0).round() as u64
         );
-        for event in &song.chart.events {
-            let name = song
-                .chart
-                .sounds
-                .get(&event.sound)
-                .cloned()
-                .unwrap_or_else(|| format!("id{}", event.sound));
+        // the played timeline: ordinary hits plus long-note heads, which is what
+        // the reference's note list carries too
+        let mut rows: Vec<(f64, String, u32, u64)> = song
+            .chart
+            .events
+            .iter()
+            .map(|event| {
+                let name = song
+                    .chart
+                    .sounds
+                    .get(&event.sound)
+                    .cloned()
+                    .unwrap_or_else(|| format!("id{}", event.sound));
+                (event.time, name, event.measure, u64::MAX)
+            })
+            .chain(song.chart.held.iter().map(|span| {
+                let name = song
+                    .chart
+                    .sounds
+                    .get(&span.sound)
+                    .cloned()
+                    .unwrap_or_else(|| format!("id{}", span.sound));
+                (span.start, name, 0, (span.end * 1_000_000.0).round() as u64)
+            }))
+            .collect();
+        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (time, name, measure, until) in rows {
             println!(
-                "{} {} {} {}",
-                (event.time * 1000.0).round() as u64,
+                "{} {} {} {} {}",
+                (time * 1000.0).round() as u64,
                 name,
-                event.measure,
-                (event.time * 1_000_000.0).round() as u64
+                measure,
+                (time * 1_000_000.0).round() as u64,
+                until
             );
         }
         return Ok(());
@@ -193,6 +241,8 @@ fn main() -> anyhow::Result<()> {
             bmsnt_framework::audio::queue::Class::Ui,
             1.0,
             pcm,
+            None,
+            0,
             None,
         );
         println!("  tone queued       {ok:?}");
@@ -423,6 +473,12 @@ fn run_bms_playback(path: &std::path::Path) -> anyhow::Result<()> {
     let stop_at: Option<f64> = std::env::var("BMSNT_PLAY_STOP_AT")
         .ok()
         .and_then(|s| s.parse().ok());
+    // pause at this chart second, then seek while paused: the transport must
+    // stay paused, silent and on the target
+    let pause_seek_at: Option<f64> = std::env::var("BMSNT_PLAY_PAUSE_SEEK_AT")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let mut pause_seek: Option<(u64, u64)> = None;
     let seek_at: Option<f64> = std::env::var("BMSNT_PLAY_SEEK_AT")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -543,6 +599,40 @@ fn run_bms_playback(path: &std::path::Path) -> anyhow::Result<()> {
                 if playback.stop(&mut engine, now) {
                     stopped = true;
                 }
+            }
+        }
+        if let Some(at) = pause_seek_at {
+            match playback.state() {
+                State::Playing
+                    if pause_seek.is_none() && playback.chart_seconds(now.played) >= at =>
+                {
+                    if playback.pause(&mut engine, now) {
+                        pause_seek = Some((0, 0));
+                    }
+                }
+                State::Paused if pause_seek == Some((0, 0)) => {
+                    let target = ((at + 5.0) * rate as f64) as u64;
+                    let submitted = stats.frames_submitted.load(Ordering::Relaxed);
+                    let ok = playback.seek(&mut engine, now, target);
+                    println!(
+                        "pause+seek: seek accepted {ok}, target {:.2} s, submitted before {submitted}",
+                        target as f64 / rate as f64
+                    );
+                    pause_seek = Some((1, target));
+                }
+                State::Paused if pause_seek.map(|(stage, _)| stage) == Some(1) => {
+                    let target = pause_seek.unwrap().1;
+                    let submitted = stats.frames_submitted.load(Ordering::Relaxed);
+                    let frame = playback.chart_frame(now.played).max(0) as u64;
+                    println!(
+                        "pause+seek: state {:?}, chart {:.3} s, target {:.3} s, submitted {submitted}",
+                        playback.state(),
+                        frame as f64 / rate as f64,
+                        target as f64 / rate as f64
+                    );
+                    pause_seek = Some((2, target));
+                }
+                _ => {}
             }
         }
         if let Some(at) = seek_at {
@@ -870,6 +960,8 @@ fn calibrate(
                 1.0,
                 slot,
                 Some(frame),
+                0,
+                None,
             )
             .is_ok()
         {
@@ -988,6 +1080,8 @@ fn run_loopback_tone(endpoint_id: &str) -> anyhow::Result<()> {
         1.0,
         slot,
         Some(head + rate as u64 / 10),
+        0,
+        None,
     );
     println!("tone queued: {queued:?}");
     println!("tone: {tone_seconds} s at 1 kHz, amplitude {amp}, capture opened at {opened:?}");
@@ -1052,6 +1146,8 @@ fn run_loopback_tone(endpoint_id: &str) -> anyhow::Result<()> {
                 1.0,
                 slot,
                 Some(head + rate as u64 / 50),
+                0,
+                None,
             );
         }
         let mut mix_peak = 0.0f32;
@@ -1148,7 +1244,7 @@ fn run_voice_matrix(endpoint_id: &str) -> anyhow::Result<()> {
                 let mut queued = 0;
                 for index in 0..count {
                     if engine
-                        .play_ref(index, 0, class, 1.0, slot, Some(frame))
+                        .play_ref(index, 0, class, 1.0, slot, Some(frame), 0, None)
                         .is_ok()
                     {
                         queued += 1;
@@ -1211,6 +1307,8 @@ fn run_voice_matrix(endpoint_id: &str) -> anyhow::Result<()> {
                 1.0,
                 slot,
                 Some(head + rate as u64 / 50),
+                0,
+                None,
             );
         }
         let mut mix_peak = 0.0f32;

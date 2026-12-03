@@ -10,6 +10,8 @@ use super::queue::{self, Cmd};
 /// One scripted command at an exact absolute frame.
 pub struct Scheduled {
     pub at_frame: u64,
+    /// device frame the voice must be cut at (a long note's tail), if any
+    pub until: Option<u64>,
     pub cmd: Cmd,
 }
 
@@ -56,6 +58,9 @@ pub fn render_offline_stats(
             // the ring is momentarily full, drain it (no budget here) and retry
             // rather than deferring the command
             let mut cmd = s.cmd.clone();
+            if let Cmd::Start(start) = &mut cmd {
+                start.until_frame = s.until;
+            }
             loop {
                 match producer.try_push(cmd) {
                     Ok(()) => break,

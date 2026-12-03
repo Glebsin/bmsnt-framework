@@ -96,6 +96,12 @@ pub struct StartCmd {
     pub pcm: PcmRef,
     /// absolute device frame to start at; `None` = as soon as possible
     pub at_frame: Option<u64>,
+    /// source frame to begin at inside the sample, for a voice that carries a
+    /// seek across: `0` plays the sample from its head
+    pub from_frame: u64,
+    /// device frame the voice must be cut at, for a long note whose sample is
+    /// longer than the note itself — `None` plays the sample to its end
+    pub until_frame: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -429,6 +435,8 @@ mod tests {
             gain: 1.0,
             pcm: PcmRef(0),
             at_frame: None,
+            from_frame: 0,
+            until_frame: None,
         })
     }
 
@@ -569,6 +577,8 @@ mod tests {
                 gain: 1.0,
                 pcm: PcmRef(0),
                 at_frame: None,
+                from_frame: 0,
+                until_frame: None,
             },
         );
         assert_eq!(err, Err(PlayError::QueueFull));
@@ -591,6 +601,8 @@ mod tests {
                     gain: 1.0,
                     pcm: PcmRef(0),
                     at_frame: None,
+                    from_frame: 0,
+                    until_frame: None,
                 },
             )
             .expect("room in the ring");

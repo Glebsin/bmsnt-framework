@@ -77,6 +77,8 @@ struct Voice {
     long: bool,
     /// start frame is inside or after the current block
     pending_start: Option<u64>,
+    /// frame the voice must be cut at (a long note's tail), if any
+    until: Option<u64>,
 }
 
 impl Default for Voice {
@@ -91,6 +93,7 @@ impl Default for Voice {
             event_id: 0,
             long: false,
             pending_start: None,
+            until: None,
         }
     }
 }
@@ -131,6 +134,16 @@ impl Mixer {
     /// value is [`MASTER_GAIN`].
     pub fn set_master_gain(&mut self, gain: f32) {
         self.master_gain = gain;
+    }
+
+    /// What is sounding right now, as `(sound_id, source frame)`. Diagnostics
+    /// only: the transport uses it to name a voice, never to mix.
+    pub fn sounding(&self) -> Vec<(u64, f64)> {
+        self.voices
+            .iter()
+            .filter(|v| v.is_active())
+            .map(|v| (v.sound_id, v.pos))
+            .collect()
     }
 
     pub fn stats(&self) -> MixStats {
@@ -295,7 +308,9 @@ impl Mixer {
         }
         self.voices[slot] = Voice {
             pcm: Some(cmd.pcm),
-            pos: 0.0,
+            // a carried voice resumes mid-sample: its source position is where
+            // the seek landed, not the head of the buffer
+            pos: cmd.from_frame as f64,
             ratio,
             gain: cmd.gain,
             class: cmd.class,
@@ -303,6 +318,7 @@ impl Mixer {
             event_id: cmd.event_id,
             long,
             pending_start,
+            until: cmd.until_frame,
         };
         self.stats.started += 1;
     }
@@ -389,6 +405,12 @@ impl Mixer {
             }
 
             for i in offset..frames {
+                // a long note's tail cuts its sample even if the sample is longer
+                if let Some(until) = v.until {
+                    if block_start + i as u64 >= until {
+                        break;
+                    }
+                }
                 let frame_pos = v.pos;
                 if frame_pos >= src_frames as f64 {
                     break;

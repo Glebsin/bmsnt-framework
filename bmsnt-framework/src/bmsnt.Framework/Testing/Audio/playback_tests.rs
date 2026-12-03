@@ -3,6 +3,7 @@
 //! without a device — including a sink that refuses pushes like a full ring.
 
 mod playback {
+    use crate::audio::pcm::PcmRef;
     use crate::audio::playback::{Due, Now, Playback, Silence, Sink, State, LOOKAHEAD_FRAMES_MS};
     use crate::audio::queue::PlayError;
 
@@ -12,6 +13,10 @@ mod playback {
     #[derive(Default)]
     struct FakeSink {
         sent: Vec<(u64, u64)>,
+        /// every command as it arrived, for the seek carry-over checks
+        dues: Vec<Due>,
+        /// what `sample_info` reports, 0 = unknown
+        sample_frames: u64,
         silences: usize,
         /// refuse this many `send` calls with `QueueFull` before accepting
         fail_sends: usize,
@@ -26,7 +31,12 @@ mod playback {
                 return Err(PlayError::QueueFull);
             }
             self.sent.push((due.at_frame, due.sound_id));
+            self.dues.push(due);
             Ok(())
+        }
+
+        fn sample_info(&self, _pcm: PcmRef) -> Option<(u64, u32)> {
+            (self.sample_frames > 0).then_some((self.sample_frames, RATE))
         }
 
         fn silence(&mut self) -> Result<(), PlayError> {
@@ -38,6 +48,9 @@ mod playback {
             Ok(())
         }
     }
+
+    /// The period the transport mixes in, which is one device block here.
+    const PERIOD_FRAMES_PORT: u64 = 480;
 
     fn playing(frames: &[u64]) -> Playback {
         let mut playback = Playback::new(RATE);
@@ -54,7 +67,10 @@ mod playback {
     /// Frames of playback until an event at `chart_frame` enters the lookahead
     /// window: `X <= head + LOOKAHEAD`.
     fn played_when_due(playback: &Playback, now: Now, chart_frame: u64) -> u64 {
-        let origin = now.played as i64 - playback.chart_frame(now.played);
+        // probe far ahead: a continuation holds its parked frame during the
+        // preroll lead-in, so the clock relation is only linear past it
+        let far = now.played + 100 * RATE as u64;
+        let origin = far as i64 - playback.chart_frame(far);
         (origin + chart_frame as i64 - LOOKAHEAD_FRAMES_MS as i64 * RATE as i64 / 1000).max(0)
             as u64
     }
@@ -308,10 +324,10 @@ mod playback {
         let resumed = Now::new(silence_played + 24_000, silence_head + 24_000);
         playback.resume(resumed);
         assert_eq!(playback.state(), State::Playing);
-        let at_settled = Now::new(
-            resumed.played + playback.preroll_frames(resumed),
-            resumed.head + playback.preroll_frames(resumed),
-        );
+        // every anchor uses the same lead-in: the buffer in flight, one period
+        // and one lookahead window, so a resume lines up with the queue
+        let lead = (resumed.head - resumed.played) + PERIOD_FRAMES_PORT;
+        let at_settled = Now::new(resumed.played + lead, resumed.head + lead);
         assert!(
             (playback.chart_seconds(at_settled.played) - settled).abs() < 1e-9,
             "the chart must continue from the settled position"
@@ -445,10 +461,19 @@ mod playback {
         playback.advance(now);
         assert_eq!(playback.state(), State::Stopped);
 
-        // seek from Stopped must not start playback
-        assert!(!playback.seek(&mut sink, now, 48_000));
-        assert_eq!(playback.state(), State::Stopped);
-        assert_eq!(sink.silences, 1, "no barrier was pushed either");
+        // a seek from Stopped only moves the playhead: one barrier, and the
+        // transport stays standing on the target instead of starting to play
+        assert!(playback.seek(&mut sink, now, 48_000));
+        assert_eq!(sink.silences, 2, "one more barrier, never two");
+        let reported = silenced(now, now.head + 480);
+        let silence_head = reported.silence.from_head.unwrap();
+        playback.advance(Now {
+            played: silence_head,
+            head: silence_head,
+            silence: reported.silence,
+        });
+        assert_eq!(playback.state(), State::Paused);
+        assert_eq!(playback.chart_frame(silence_head), 48_000);
     }
 
     #[test]
@@ -582,6 +607,294 @@ mod playback {
     }
 
     #[test]
+    fn a_stopped_transport_reports_the_frame_it_stopped_on() {
+        // the device clock keeps running after a pause: the chart must not
+        let mut playback = playing(&[0, 48_000, 96_000]);
+        let now = start(&mut playback, 0, 1_000);
+        let mut sink = FakeSink::default();
+        playback.pump(&mut sink, now);
+
+        assert!(playback.pause(&mut sink, now));
+        let reported = silenced(now, now.head + 480);
+        let silence_head = reported.silence.from_head.unwrap();
+        let settled = Now {
+            played: silence_head,
+            head: silence_head,
+            silence: reported.silence,
+        };
+        playback.advance(settled);
+        assert_eq!(playback.state(), State::Paused);
+
+        let frozen = playback.chart_frame(settled.played);
+        assert_eq!(
+            playback.chart_frame(settled.played + 10 * RATE as u64),
+            frozen,
+            "a paused transport reports a frozen position"
+        );
+
+        assert!(playback.stop(&mut sink, settled));
+        assert_eq!(
+            playback.chart_frame(settled.played + 20 * RATE as u64),
+            frozen,
+            "a stopped transport keeps the frame it stopped on"
+        );
+    }
+
+    #[test]
+    fn play_from_here_continues_the_track_instead_of_restarting() {
+        let mut playback = playing(&[0, 48_000, 96_000]);
+        let now = start(&mut playback, 0, 1_000);
+        let mut sink = FakeSink::default();
+        playback.pump(&mut sink, now);
+
+        // the switch happens mid-track, a full second in
+        let here = Now {
+            played: 24_000,
+            head: 25_000,
+            silence: Silence::default(),
+        };
+        assert!(playback.stop_now(&mut sink, here));
+        let frozen = playback.chart_frame(here.played);
+
+        playback.play_from_here(here);
+        assert_eq!(playback.state(), State::Playing);
+        assert_eq!(
+            playback.chart_frame(here.played),
+            frozen,
+            "PLAY does not step the playhead back over the preroll"
+        );
+        // the playhead walks on from the parked frame as the clock catches up,
+        // and the chart keeps its own time from there
+        let later = playback.chart_frame(here.played + 10 * RATE as u64);
+        assert!(
+            later > frozen,
+            "PLAY picks up the parked frame, not chart time 0: {frozen} -> {later}"
+        );
+        assert!(
+            playback.stats().remaining < 3,
+            "everything before the parked frame stays played"
+        );
+    }
+
+    #[test]
+    fn stop_now_cuts_at_once_and_keeps_the_position() {
+        // leaving a scene must not let the sound outlive it by a pause barrier:
+        // the cut lands on the frame the switch happens on
+        let mut playback = playing(&[0, 48_000, 96_000]);
+        let now = start(&mut playback, 0, 1_000);
+        let mut sink = FakeSink::default();
+        playback.pump(&mut sink, now);
+
+        let here = Now {
+            played: 24_000,
+            head: 25_000,
+            silence: Silence::default(),
+        };
+        let frozen = playback.chart_frame(here.played);
+        assert!(playback.stop_now(&mut sink, here));
+        assert_eq!(sink.silences, 1, "silence was asked for at once");
+        assert_eq!(playback.state(), State::Paused);
+        assert_eq!(
+            playback.chart_frame(here.played),
+            frozen,
+            "the transport is parked where the cut happened"
+        );
+
+        // nothing is queued while parked, and resuming continues from there
+        let queued_before = sink.sent.len();
+        playback.resume(here);
+        assert_eq!(playback.state(), State::Playing);
+        // resume re-anchors the clock with the usual preroll lead-in, so the
+        // chart time reaches the frozen frame once that lead-in is played
+        let preroll = (frozen - playback.chart_frame(here.played)) as u64;
+        assert_eq!(
+            playback.chart_frame(here.played + preroll),
+            frozen,
+            "resume picks up exactly where the scene was left"
+        );
+        playback.pump(&mut sink, here);
+        assert_eq!(
+            sink.sent.len(),
+            queued_before,
+            "resuming does not replay what was already heard"
+        );
+    }
+
+    #[test]
+    fn stop_rewinds_the_reported_position_to_zero() {
+        // STOP is not a pause: the transport parks at chart time 0 and the
+        // playhead must read 0 there, not keep counting with the device clock
+        let mut playback = playing(&[0, 48_000, 96_000]);
+        let now = start(&mut playback, 0, 1_000);
+        let mut sink = FakeSink::default();
+        playback.pump(&mut sink, now);
+
+        assert!(playback.stop(&mut sink, now));
+        let reported = silenced(now, now.head + 480);
+        let silence_head = reported.silence.from_head.unwrap();
+        let stopped = Now {
+            played: silence_head,
+            head: silence_head,
+            silence: reported.silence,
+        };
+        playback.advance(stopped);
+        assert_eq!(playback.state(), State::Stopped);
+        assert_eq!(playback.chart_frame(stopped.played), 0);
+        assert_eq!(
+            playback.chart_frame(stopped.played + 48_000),
+            0,
+            "a stopped transport does not advance"
+        );
+
+        // and PLAY afterwards continues from 0, not from where it stood
+        playback.play_from_here(stopped);
+        assert_eq!(playback.state(), State::Playing);
+        assert_eq!(playback.chart_frame(stopped.played), 0);
+    }
+
+    #[test]
+    fn play_while_the_stop_is_still_draining_starts_from_the_beginning() {
+        // the buffer keeps playing after the stop is pressed: a play that
+        // arrives before the silence settles must still rewind, not resume at
+        // the frame the stop was pressed on
+        let mut playback = playing(&[0, 48_000, 96_000]);
+        let base = start(&mut playback, 0, 1_000);
+        let preroll = playback.preroll_frames(base);
+        let mut sink = FakeSink::default();
+
+        let played = base.played + preroll + 60 * RATE as u64;
+        let now = Now::new(played, played + 1_000);
+        assert_eq!(playback.chart_frame(played), 60 * RATE as i64);
+        assert!(playback.stop(&mut sink, now));
+
+        // the silence has not settled yet: the transport is still stopping
+        assert!(matches!(playback.state(), State::Stopping { .. }));
+        playback.play_from_here(now);
+        assert_eq!(
+            playback.chart_frame(played),
+            0,
+            "PLAY after STOP begins the chart again"
+        );
+    }
+
+    #[test]
+    fn seeking_while_paused_queues_nothing() {
+        // a paused transport is silent, so a seek while paused must move the
+        // position without opening a single voice
+        let mut playback = playing(&[0, 48_000, 96_000, 144_000]);
+        let started = start(&mut playback, 0, 1_000);
+        let mut sink = FakeSink::default();
+
+        let at_one_second = Now::new(
+            started.played + playback.preroll_frames(started) + 48_000,
+            started.head + playback.preroll_frames(started) + 48_000,
+        );
+        playback.pump(&mut sink, at_one_second);
+        assert!(playback.pause(&mut sink, at_one_second));
+
+        let reported = silenced(at_one_second, at_one_second.head + 480);
+        let silence_head = reported.silence.from_head.unwrap();
+        let silence_played = silence_head - (reported.head - reported.played);
+        let paused = Now {
+            played: silence_played,
+            head: silence_head,
+            silence: reported.silence,
+        };
+        playback.advance(paused);
+        assert_eq!(playback.state(), State::Paused);
+        let sent_while_paused = sink.sent.len();
+
+        assert!(playback.seek(&mut sink, paused, 96_000));
+        assert!(playback.poll(paused).is_none(), "no voice while seeking");
+
+        let reported = silenced(paused, paused.head + 480);
+        let seek_head = reported.silence.from_head.unwrap();
+        let seek_played = seek_head - (reported.head - reported.played);
+        let settled = Now {
+            played: seek_played,
+            head: seek_head,
+            silence: reported.silence,
+        };
+        playback.advance(settled);
+        assert_eq!(playback.state(), State::Paused, "a pause stays paused");
+        assert_eq!(playback.chart_frame(settled.played), 96_000);
+
+        // the clock keeps running while paused: not one event may be opened,
+        // and no tail may be carried across either
+        for i in 1..=20u64 {
+            let later = Now::new(settled.played + i * 480, settled.head + i * 480);
+            playback.pump(&mut sink, later);
+            assert!(playback.poll(later).is_none());
+        }
+        assert_eq!(
+            sink.sent.len(),
+            sent_while_paused,
+            "seeking while paused must stay silent"
+        );
+    }
+
+    #[test]
+    fn a_seek_from_stopped_moves_the_head_without_playing() {
+        // a bar click on a stopped chart moves the playhead and nothing else:
+        // no voice may open until PLAY is pressed
+        let mut playback = playing(&[0, 48_000, 96_000]);
+        let now = start(&mut playback, 0, 1_000);
+        let mut sink = FakeSink::default();
+        playback.pump(&mut sink, now);
+        assert!(playback.stop(&mut sink, now));
+        let stopped_report = silenced(now, now.head + 480);
+        let stopped_head = stopped_report.silence.from_head.unwrap();
+        let stopped = Now {
+            played: stopped_head,
+            head: stopped_head,
+            silence: stopped_report.silence,
+        };
+        playback.advance(stopped);
+        assert_eq!(playback.state(), State::Stopped);
+
+        assert!(playback.seek(&mut sink, stopped, 48_000));
+        let reported = silenced(stopped, stopped.head + 480);
+        let silence_head = reported.silence.from_head.unwrap();
+        let settled = Now {
+            played: silence_head,
+            head: silence_head,
+            silence: reported.silence,
+        };
+        playback.advance(settled);
+        assert_eq!(playback.state(), State::Paused, "a seek never starts sound");
+        assert_eq!(playback.chart_frame(settled.played), 48_000);
+        assert!(sink.sent.is_empty(), "not one voice was opened");
+    }
+
+    #[test]
+    fn a_seek_reports_its_target_before_the_tail_drains() {
+        // the bar must land where the user clicked right away; showing the old
+        // anchor for a few milliseconds reads as a flicker back to the pause
+        let mut playback = playing(&[0, 48_000, 96_000]);
+        let now = start(&mut playback, 0, 1_000);
+        let mut sink = FakeSink::default();
+        playback.pump(&mut sink, now);
+        assert!(playback.stop(&mut sink, now));
+        let reported = silenced(now, now.head + 480);
+        let silence_head = reported.silence.from_head.unwrap();
+        let stopped = Now {
+            played: silence_head,
+            head: silence_head,
+            silence: reported.silence,
+        };
+        playback.advance(stopped);
+        assert_eq!(playback.chart_frame(stopped.played), 0);
+
+        assert!(playback.seek(&mut sink, stopped, 96_000));
+        assert_eq!(
+            playback.chart_frame(stopped.played),
+            96_000,
+            "the target is reported while the tail is still draining"
+        );
+        assert_eq!(playback.chart_frame(stopped.played + 4_800), 96_000);
+    }
+
+    #[test]
     fn seek_waits_for_the_tail_so_old_and_new_audio_never_overlap() {
         let mut playback = playing(&[0, 48_000, 96_000]);
         let now = start(&mut playback, 0, 1_000);
@@ -623,6 +936,57 @@ mod playback {
         );
         playback.commit(due);
         assert_eq!(playback.stats().queued, 1);
+    }
+
+    #[test]
+    fn a_seek_carries_the_voices_that_would_still_be_sounding() {
+        // A seek used to queue only the events *at or after* the target, so every
+        // sample that began earlier and was still sounding simply vanished: the
+        // mix after the jump was thinner than a continuous play. The transport now
+        // re-opens those voices at the source frame the target lands on.
+        let mut playback = playing(&[0, 10_000, 90_000]);
+        let now = start(&mut playback, 0, 1_000);
+        let mut sink = FakeSink {
+            sample_frames: 3 * RATE as u64,
+            ..FakeSink::default()
+        };
+        playback.pump(&mut sink, now);
+        sink.sent.clear();
+        sink.dues.clear();
+
+        let target = 40_000;
+        assert!(playback.seek(&mut sink, now, target));
+        let reported = silenced(now, now.head + 480);
+        let silence_head = reported.silence.from_head.unwrap();
+        let settled = Now {
+            played: silence_head,
+            head: silence_head,
+            silence: reported.silence,
+        };
+        playback.advance(settled);
+        playback.pump(&mut sink, settled);
+
+        let carried: Vec<Due> = sink
+            .dues
+            .iter()
+            .copied()
+            .filter(|d| d.from_frame > 0)
+            .collect();
+        assert_eq!(
+            carried.len(),
+            2,
+            "the two voices already sounding are carried, the one at 90 000 is not: {carried:?}"
+        );
+        // the target is 40 000 frames in, so both play from exactly where a
+        // continuous play would be at that instant — same phase, same tail
+        let mut offsets: Vec<u64> = carried.iter().map(|d| d.from_frame).collect();
+        offsets.sort_unstable();
+        assert_eq!(offsets, vec![30_000, 40_000]);
+        assert!(
+            carried.iter().all(|d| d.at_frame
+                == settled.played + (settled.head - settled.played) + PERIOD_FRAMES_PORT),
+            "every carried voice starts on the frame the transport resumes on"
+        );
     }
 
     #[test]
