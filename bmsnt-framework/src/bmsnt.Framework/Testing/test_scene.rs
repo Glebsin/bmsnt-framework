@@ -26,10 +26,11 @@ pub trait TestCase {
     fn seek_for_test(&mut self) {}
 
     /// Called every loop pass while the scene is active, *including* passes that
-    /// skip rendering because the window is minimized or occluded. Anything that
-    /// must keep running in the background — audio above all — belongs here and
-    /// not in `draw`.
-    fn tick(&mut self) {}
+    /// skip rendering because the window is minimized, occluded, or because the
+    /// scene's [`sig`](Self::sig) has not changed. Anything that must keep
+    /// running regardless of repaints — audio above all, and input handling for
+    /// scenes that take text — belongs here and not in `draw`.
+    fn tick(&mut self, _input: &InputCore) {}
 
     /// Called when the scene becomes the selected one: a scene that owns a
     /// resource starts it here, so nothing runs before the user sees it.

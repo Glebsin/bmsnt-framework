@@ -382,3 +382,117 @@ pub fn window_profile(
     }
     (peak, loud)
 }
+
+/// Lay captured packets back onto the device timeline.
+///
+/// `pos` is the device frame each packet starts at, so a gap is filled with
+/// silence in place instead of shifting everything after it. Where packets
+/// overlap, the first copy of a sample wins and the conflict is counted. The
+/// returned tuple is `(samples, first, frames, overlaps)`, interleaved.
+pub fn assemble(packets: &[(u64, Vec<f32>)], channels: usize) -> (Vec<f32>, u64, usize, u64) {
+    let Some((first, _)) = packets.first() else {
+        return (Vec::new(), 0, 0, 0);
+    };
+    let first = *first;
+    let last = packets
+        .iter()
+        .map(|(pos, samples)| pos + (samples.len() / channels.max(1)) as u64)
+        .max()
+        .unwrap_or(first);
+    let frames = last.saturating_sub(first) as usize;
+    let mut out = vec![0.0f32; frames * channels];
+    let mut filled = vec![false; frames];
+    let mut overlaps = 0u64;
+    for (pos, samples) in packets {
+        let start = pos.saturating_sub(first) as usize;
+        for (frame, chunk) in samples.chunks(channels).enumerate() {
+            let index = start + frame;
+            if index >= frames {
+                break;
+            }
+            if filled[index] {
+                overlaps += 1;
+                continue;
+            }
+            filled[index] = true;
+            out[index * channels..index * channels + chunk.len()].copy_from_slice(chunk);
+        }
+    }
+    (out, first, frames, overlaps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::assemble;
+
+    fn packet(pos: u64, frames: usize, channels: usize, value: f32) -> (u64, Vec<f32>) {
+        (pos, vec![value; frames * channels])
+    }
+
+    #[test]
+    fn contiguous_packets_keep_their_order() {
+        let packets = [packet(100, 4, 2, 0.5), packet(104, 4, 2, 0.75)];
+        let (samples, first, frames, overlaps) = assemble(&packets, 2);
+        assert_eq!(first, 100);
+        assert_eq!(frames, 8);
+        assert_eq!(overlaps, 0);
+        assert_eq!(samples.len(), 16);
+        assert_eq!(samples[0], 0.5);
+        assert_eq!(samples[15], 0.75);
+    }
+
+    #[test]
+    fn a_gap_becomes_silence_where_it_belongs() {
+        // packet 1 covers 100..104, packet 2 starts at 108: frames 104..108 are
+        // silence, and packet 2 is not shifted backwards
+        let packets = [packet(100, 4, 2, 0.5), packet(108, 4, 2, 0.75)];
+        let (samples, first, frames, _) = assemble(&packets, 2);
+        assert_eq!(first, 100);
+        assert_eq!(frames, 12);
+        assert_eq!(samples[(4 * 2)], 0.0, "first gap frame is silent");
+        assert_eq!(samples[(7 * 2)], 0.0, "last gap frame is silent");
+        assert_eq!(
+            samples[(8 * 2)],
+            0.75,
+            "the next packet lands after the gap"
+        );
+    }
+
+    #[test]
+    fn an_overlap_keeps_the_first_copy_and_counts_it() {
+        let packets = [packet(100, 4, 2, 0.5), packet(102, 4, 2, 0.75)];
+        let (samples, _, frames, overlaps) = assemble(&packets, 2);
+        assert_eq!(frames, 6);
+        assert_eq!(overlaps, 2, "two frames were offered twice");
+        assert_eq!(samples[2 * 2], 0.5, "the first copy wins");
+        assert_eq!(
+            samples[5 * 2],
+            0.75,
+            "the tail of the second packet is kept"
+        );
+    }
+
+    #[test]
+    fn a_first_packet_that_starts_late_is_the_origin() {
+        let packets = [packet(5_000, 4, 2, 0.25)];
+        let (samples, first, frames, _) = assemble(&packets, 2);
+        assert_eq!(first, 5_000);
+        assert_eq!(frames, 4);
+        assert_eq!(samples[0], 0.25);
+    }
+
+    #[test]
+    fn every_channel_survives() {
+        let packets = [(100u64, vec![1.0, 2.0, 3.0, 4.0])];
+        let (samples, _, frames, _) = assemble(&packets, 2);
+        assert_eq!(frames, 2);
+        assert_eq!(samples, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn an_empty_capture_has_no_frames() {
+        let (samples, first, frames, overlaps) = assemble(&[], 2);
+        assert!(samples.is_empty());
+        assert_eq!((first, frames, overlaps), (0, 0, 0));
+    }
+}

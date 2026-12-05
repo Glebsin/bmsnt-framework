@@ -120,12 +120,17 @@ struct Game {
     /// scratch buffer: static UI text + dynamic scene text, uploaded as one
     /// text-vertex layer
     text_scratch: Vec<crate::text::Vertex>,
+    /// the scene's own text vertices, reused every frame instead of allocating
+    scene_text: Vec<crate::text::Vertex>,
     /// cached UI layer: instances after ui::draw and text verts (reused while
     /// a scene runs — the UI does not change frame to frame)
     ui_snap: Vec<f32>,
     /// true while a swapchain recreation is deferred (drawable is 0x0)
     recreate_deferred: bool,
-    ui_verts: Vec<crate::text::Vertex>,
+    /// UI text/rows/seen/caption buffers, reused every frame
+    ui_buffers: crate::testing::ui::UiBuffers,
+    /// status line, formatted in place instead of into a fresh `String`
+    ui_status: String,
     /// last field: must be dropped AFTER ctx (the surface holds the hwnd)
     window: Window,
 }
@@ -233,20 +238,30 @@ impl Game {
             no_sprites: std::env::var("BMSNT_NOSPRITES").is_ok(),
             screen_items,
             text_scratch: Vec::new(),
+            scene_text: Vec::new(),
             ui_snap: Vec::new(),
-            ui_verts: Vec::new(),
+            ui_buffers: crate::testing::ui::UiBuffers::default(),
+            ui_status: String::new(),
             recreate_deferred: false,
             window,
         })
     }
 
     unsafe fn run(mut self) -> Result<()> {
+        // the diagnostic triggers are read once: `env::var` allocates a `String`
+        // and walks the process environment, and the frame loop runs thousands
+        // of times a second for values that only a restart can change
+        let seek_at: Option<u64> = std::env::var("BMSNT_SEEK_AT")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        let shot_at: Option<u64> = std::env::var("BMSNT_SHOT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok());
         let auto_exit_ms: Option<u64> = std::env::var("BLACK_SCREEN_SECS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .map(|s| s * 1000);
         let start_ticks = sdl3_sys::everything::SDL_GetTicks();
-
         // a frame-path failure does not skip teardown: it is carried out of the
         // loop, every resource is released in order, and then it is returned
         let mut running = true;
@@ -281,23 +296,19 @@ impl Game {
                 break;
             }
             // TEMP: seek like a bar click at N seconds
-            if let Ok(at) = std::env::var("BMSNT_SEEK_AT") {
-                if let Ok(at) = at.parse::<u64>() {
-                    if !seeked_once
-                        && sdl3_sys::everything::SDL_GetTicks() - start_ticks >= at * 1000
-                    {
-                        seeked_once = true;
-                        if let Some(i) = self.ui.selected_test {
-                            self.screens[i].seek_for_test();
-                            crate::elog!("TEMP: seek fired at t={at}s");
-                        }
+            if let Some(at) = seek_at {
+                if !seeked_once && sdl3_sys::everything::SDL_GetTicks() - start_ticks >= at * 1000 {
+                    seeked_once = true;
+                    if let Some(i) = self.ui.selected_test {
+                        self.screens[i].seek_for_test();
+                        crate::elog!("TEMP: seek fired at t={at}s");
                     }
                 }
             }
             // the active scene advances before any render decision is taken:
             // a minimized window must not take its audio down with it
             if let Some(i) = self.active_scene() {
-                self.screens[i].tick();
+                self.screens[i].tick(&self.input);
             }
 
             // minimized: the drawable is 0x0 — skip the whole frame and wait
@@ -476,10 +487,14 @@ impl Game {
             self.last_sig = Some(sig);
 
             if ui_changed {
-                let status = format!(
+                use std::fmt::Write as _;
+                self.ui_status.clear();
+                let _ = write!(
+                    self.ui_status,
                     "FPS {shown_fps}  {fps_ms:.2} MS  {}",
                     if flip_lost { "FLIP LOST" } else { "FLIP OK" }
                 );
+                let status = &self.ui_status;
                 let t_ui0 = Instant::now();
                 #[cfg(feature = "profiling")]
                 let _zone = tracy_client::span!("ui-draw");
@@ -492,30 +507,32 @@ impl Game {
                     .map(|i| i < self.screens.len() && !self.screens[i].auto_start())
                     .unwrap_or(false);
                 self.sprites.begin();
-                let verts = ui::draw(
+                ui::draw(
                     &mut self.sprites,
+                    &mut self.ui_buffers,
                     &layout,
                     &self.ui,
                     &self.screen_items,
                     mx,
                     my,
                     (w, h),
-                    &status,
+                    status,
                     scene_running,
                     scene_full,
                     has_actions,
                 );
                 self.stats.t_ui += t_ui0.elapsed().as_nanos();
 
-                if verts.len() > MAX_VERTS {
-                    fatal = Some(anyhow!("ui frame too long: {} verts", verts.len()));
+                if self.ui_buffers.verts.len() > MAX_VERTS {
+                    fatal = Some(anyhow!(
+                        "ui frame too long: {} verts",
+                        self.ui_buffers.verts.len()
+                    ));
                     break;
                 }
 
-                // cache the static UI layer (instances pushed so far share
-                // the full-frame scissor section created by ui::draw)
-                self.ui_verts.clear();
-                self.ui_verts.extend_from_slice(&verts);
+                // the static UI layer (instances pushed so far share the
+                // full-frame scissor section created by ui::draw)
                 self.ui_snap.clear();
                 self.ui_snap.extend_from_slice(self.sprites.instances());
 
@@ -523,7 +540,7 @@ impl Game {
                 // snapshot the new UI content; image regions are written in
                 // write_image_verts/upload_region after each image's fence
                 // signals — never while its CB may still be in flight
-                self.renderer.upload_verts(&self.ui_verts);
+                self.renderer.upload_verts(&self.ui_buffers.verts);
                 for i in 0..self.swapchain.image_count() {
                     self.renderer.mark_dirty(i);
                 }
@@ -567,7 +584,8 @@ impl Game {
                         } else {
                             layout.game
                         };
-                        let mut scene_text = Vec::new();
+                        let mut scene_text = std::mem::take(&mut self.scene_text);
+                        scene_text.clear();
                         let t_sc0 = Instant::now();
                         #[cfg(feature = "profiling")]
                         let _zone = tracy_client::span!("scene-draw");
@@ -587,7 +605,7 @@ impl Game {
                         if !scene_text.is_empty() {
                             let mut combined = std::mem::take(&mut self.text_scratch);
                             combined.clear();
-                            combined.extend_from_slice(&self.ui_verts);
+                            combined.extend_from_slice(&self.ui_buffers.verts);
                             combined.extend_from_slice(&scene_text);
                             if combined.len() > MAX_VERTS {
                                 fatal = Some(anyhow!(
@@ -599,6 +617,7 @@ impl Game {
                             self.renderer.upload_verts(&combined);
                             self.text_scratch = combined;
                         }
+                        self.scene_text = scene_text;
                     }
                 }
                 // per-frame scene data: the composed list is written to the
@@ -750,12 +769,10 @@ impl Game {
             }
 
             // diagnostics: auto-screenshot at N seconds (BMSNT_SHOT_SECS)
-            if let Ok(secs) = std::env::var("BMSNT_SHOT_SECS") {
-                if let Ok(ms) = secs.parse::<u64>() {
-                    if !shot_done && now - start_ticks >= ms * 1000 {
-                        self.renderer.request_screenshot();
-                        shot_done = true;
-                    }
+            if let Some(ms) = shot_at {
+                if !shot_done && now - start_ticks >= ms * 1000 {
+                    self.renderer.request_screenshot();
+                    shot_done = true;
                 }
             }
 

@@ -329,8 +329,13 @@ const FONT: [(&str, [u8; 7]); 52] = [
 ];
 
 fn glyph(ch: char) -> Option<[u8; 7]> {
-    let s = ch.to_string();
-    FONT.iter().find(|(k, _)| *k == s).map(|(_, v)| *v)
+    // the table is keyed by one-character strings; a stack-encoded char is
+    // compared byte for byte, so the lookup allocates nothing per glyph
+    let mut key = [0u8; 4];
+    let key = ch.encode_utf8(&mut key).as_bytes();
+    FONT.iter()
+        .find(|(k, _)| k.as_bytes() == key)
+        .map(|(_, v)| *v)
 }
 
 #[inline]
@@ -339,6 +344,7 @@ fn ndc(px: f32, py: f32, w: f32, h: f32) -> (f32, f32) {
 }
 
 /// Triangulate text into NDC vertices for a w x h viewport, color (r,g,b).
+#[hotpath::measure]
 pub fn build_text(
     text: &str,
     x0: f32,
@@ -348,7 +354,29 @@ pub fn build_text(
     h: f32,
     color: (f32, f32, f32),
 ) -> Vec<Vertex> {
-    let mut out = Vec::with_capacity(text.len() * 6 * 20);
+    // every lit pixel of the 5x7 grid is six vertices, and a glyph lights about
+    // fourteen of them: `text.len() * 84` is the typical size, not the worst
+    // case, so a dense line may still grow once — reserving the worst case
+    // instead cost 2.4 KB per character and grew the frame past the atlas
+    let mut out = Vec::with_capacity(text.len() * 84);
+    build_text_into(&mut out, text, x0, y0, scale, w, h, color);
+    out
+}
+
+/// Same glyphs, appended to a caller-owned buffer: the draw path reuses one
+/// vertex list per frame instead of allocating a fresh `Vec` per string.
+#[hotpath::measure]
+#[allow(clippy::too_many_arguments)]
+pub fn build_text_into(
+    out: &mut Vec<Vertex>,
+    text: &str,
+    x0: f32,
+    y0: f32,
+    scale: f32,
+    w: f32,
+    h: f32,
+    color: (f32, f32, f32),
+) {
     let (r, g, b) = color;
     let mut cx = x0;
 
@@ -420,11 +448,11 @@ pub fn build_text(
         }
         cx += 6.0 * scale;
     }
-    out
 }
 
 /// Push a solid-color axis-aligned rectangle (two triangles), px coords
 /// against a w x h viewport.
+#[allow(clippy::too_many_arguments)]
 pub fn push_rect(
     out: &mut Vec<Vertex>,
     x: f32,

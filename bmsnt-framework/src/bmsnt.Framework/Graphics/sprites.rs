@@ -816,6 +816,7 @@ impl SpriteBatcher {
     // --- CPU-side batching ---
 
     /// Clear the instance list. Call once per frame.
+    #[hotpath::measure]
     pub fn begin(&mut self) {
         self.instances.clear();
         self.sections.clear();
@@ -823,6 +824,24 @@ impl SpriteBatcher {
     }
 
     /// Snapshot of all instances pushed so far (cache a static UI layer).
+    /// Scissor sections queued for this frame: a steady frame must not add
+    /// any beyond what the first frame of the same shape queued.
+    pub fn section_count(&self) -> usize {
+        self.sections.len()
+    }
+
+    /// Capacity of the section list: like the instance buffer, it may only
+    /// grow while the frame shape is still changing.
+    pub fn section_capacity(&self) -> usize {
+        self.sections.capacity()
+    }
+
+    /// Capacity of the instance buffer, for the "no growth on a steady frame"
+    /// checks: bytes can be reallocated only while this is still rising.
+    pub fn instance_capacity(&self) -> usize {
+        self.instances.capacity()
+    }
+
     pub fn instances(&self) -> &[f32] {
         &self.instances
     }

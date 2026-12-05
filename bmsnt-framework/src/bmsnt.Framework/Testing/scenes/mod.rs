@@ -2,7 +2,7 @@
 //! implementations in osu). Registering a new scene: implement `TestCase`
 //! here, re-export it below and register it in `Game`.
 
-mod audio_player;
+pub(crate) mod audio_player;
 mod key_combination;
 mod sprite_batch;
 

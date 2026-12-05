@@ -213,6 +213,7 @@ mod decode {
 mod cache {
     use crate::audio::cache::SoundCache;
     use crate::audio::pcm::PcmTable;
+    use crate::audio::queue::Cmd;
     use crate::audio::render::write_wav_i16;
     use std::path::PathBuf;
 
@@ -227,6 +228,142 @@ mod cache {
         let samples: Vec<f32> = vec![value; 240 * 2];
         write_wav_i16(&path, 48_000, 2, &samples).expect("write wav");
         path
+    }
+
+    #[test]
+    fn a_long_note_with_the_same_wav_on_both_ends_has_no_tail_sound() {
+        // beatoraja stores a same-wav LN end as -2, silent in its driver; BMZ
+        // normalizes it to `end_sound = None` (import/long_note.rs). A second
+        // `Start` for the same id would stop the head's own voice.
+        let chart = crate::bms::BmsChart::parse(
+            "#BPM 120
+#WAV01 a.wav
+#00051:0101
+",
+        );
+        assert_eq!(chart.held.len(), 1);
+        assert_eq!(chart.held[0].start_sound, 1);
+        assert_eq!(
+            chart.held[0].end_sound, None,
+            "same wav: the tail is silent"
+        );
+    }
+
+    #[test]
+    fn a_long_note_with_its_own_end_wav_keeps_the_tail_sound() {
+        let chart = crate::bms::BmsChart::parse(
+            "#BPM 120
+#WAV01 a.wav
+#WAV02 b.wav
+#00051:0102
+",
+        );
+        assert_eq!(chart.held.len(), 1);
+        assert_eq!(chart.held[0].start_sound, 1);
+        assert_eq!(chart.held[0].end_sound, Some(2), "a different wav sounds");
+    }
+
+    #[test]
+    fn a_long_note_whose_end_names_no_existing_wav_sounds_once() {
+        // the tail points at 05, and no `#WAV05` exists: the pair is kept, but
+        // the schedule can open only the head, because there is no sample to
+        // start at the tail
+        use crate::bms::BmsSong;
+
+        let dir = temp_dir("ln_missing_end");
+        wav(&dir, "a.wav", 0.5);
+        let path = dir.join("t.bms");
+        std::fs::write(
+            &path,
+            "#BPM 120
+#WAV01 a.wav
+#00051:0105
+",
+        )
+        .expect("write chart");
+
+        let table = PcmTable::with_capacity(8);
+        let song = BmsSong::load(&path, &table).expect("load");
+        assert_eq!(song.chart.held.len(), 1, "the pair itself exists");
+        assert_eq!(song.chart.held[0].end_sound, Some(5));
+        let schedule = song.schedule_at(44_100);
+        assert_eq!(schedule.len(), 1, "only the head has a sample to start");
+        assert_eq!(schedule[0].at_frame, 0);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn the_chart_length_includes_a_trailing_long_note() {
+        // the feeder parks the transport on `last_event_time`, so a tail that
+        // ends after the last ordinary note must be what the length reports —
+        // otherwise the chart parks before that tail is handed to the mixer
+        let chart = crate::bms::BmsChart::parse(
+            "#BPM 120
+#00011:0101
+#00051:0001
+#00151:01
+",
+        );
+        // last ordinary hit is at 1 s, the held tail is at 2 s
+        assert!(
+            (chart.last_event_time() - 2.0).abs() < 1e-9,
+            "{}",
+            chart.last_event_time()
+        );
+
+        // and a chart that is only long notes reports its tail as well
+        let only_ln = crate::bms::BmsChart::parse(
+            "#BPM 120
+#00051:01
+#00151:01
+",
+        );
+        assert!(
+            (only_ln.last_event_time() - 2.0).abs() < 1e-9,
+            "{}",
+            only_ln.last_event_time()
+        );
+    }
+
+    #[test]
+    fn both_ends_of_a_long_note_become_separate_starts() {
+        // not just the parsed fields: the schedule itself must carry two starts,
+        // each with its own wav, and no `until` slice — the tail is a new voice,
+        // which is what LR2's JudgeManager and BMZ's LongEnd scheduling do
+        use crate::bms::BmsSong;
+
+        let dir = temp_dir("ln_schedule");
+        wav(&dir, "a.wav", 0.5);
+        wav(&dir, "b.wav", -0.5);
+        let path = dir.join("t.bms");
+        std::fs::write(
+            &path,
+            "#BPM 120
+#WAV01 a.wav
+#WAV02 b.wav
+#00051:0102
+",
+        )
+        .expect("write chart");
+
+        let table = PcmTable::with_capacity(8);
+        let song = BmsSong::load(&path, &table).expect("load");
+        let schedule = song.schedule_at(44_100);
+
+        assert_eq!(schedule.len(), 2, "head and tail are two starts");
+        assert_eq!(schedule[0].at_frame, 0);
+        assert_eq!(schedule[1].at_frame, 44_100, "the tail lands one second in");
+        assert!(schedule[0].until.is_none(), "no slice on the head");
+        assert!(schedule[1].until.is_none(), "no slice on the tail");
+        let ids: Vec<u64> = schedule
+            .iter()
+            .filter_map(|s| match &s.cmd {
+                Cmd::Start(start) => Some(start.sound_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec![1, 2], "each end keeps its own #WAVxx");
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -315,6 +452,60 @@ mod bms {
     }
 
     #[test]
+    fn base_62_charts_read_ids_in_base_62() {
+        // `#BASE 62` is the whole difference for a chart like [Another7].bme:
+        // `10` is 62, not 36, and `0G` is 16 in both bases, so a chart only
+        // breaks above 35 sounds — which is most of them
+        let chart = BmsChart::parse(
+            "#BASE 62
+             #BPM 150
+             #WAV0G snare.wav
+             #WAV10 crash.wav
+             #00011:0G10
+",
+        );
+        assert!(chart.base62, "the header declares base 62");
+        assert_eq!(
+            chart.sounds.get(&16).map(String::as_str),
+            Some("snare.wav"),
+            "0G is 16"
+        );
+        assert_eq!(
+            chart.sounds.get(&62).map(String::as_str),
+            Some("crash.wav"),
+            "10 is 62 in base 62"
+        );
+        let sounds: Vec<u32> = chart.events.iter().map(|e| e.sound).collect();
+        assert_eq!(sounds, vec![16, 62], "the objects decode the same way");
+        // and the key the loader looks up is the one the file wrote
+        let keys: Vec<String> = crate::bms::BmsChart::sound_files(&chart)
+            .map(|(k, _)| k)
+            .collect();
+        assert!(keys.contains(&"0G".to_string()));
+        assert!(keys.contains(&"10".to_string()));
+    }
+
+    #[test]
+    fn base_36_charts_keep_their_own_key_text() {
+        // without `#BASE 62` the same `10` is 36, and the key stays `10` — the
+        // lookup used to format ids as hex, which made every chart above 35
+        // keysounds play the wrong sample
+        let chart = BmsChart::parse(
+            "#BPM 150
+#WAV10 crash.wav
+#00011:10
+",
+        );
+        assert!(!chart.base62);
+        assert_eq!(chart.sounds.get(&36).map(String::as_str), Some("crash.wav"));
+        assert_eq!(chart.events[0].sound, 36);
+        let keys: Vec<String> = crate::bms::BmsChart::sound_files(&chart)
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(keys, vec!["10".to_string()]);
+    }
+
+    #[test]
     fn four_beats_of_a_120_bpm_measure_are_two_seconds() {
         let chart = BmsChart::parse("#BPM 120\n#WAV01 a\n#00011:01010101\n");
         let times: Vec<f64> = chart.events.iter().map(|e| e.time).collect();
@@ -375,21 +566,62 @@ mod bms {
     }
 
     #[test]
-    fn hidden_lane_channels_still_play_their_keysound() {
-        // 31-39 / 41-49 are invisible lanes: no drawing, but the sample sounds.
-        // beatoraja feeds `TimeLine.getHiddenNote` to the audio driver the same
-        // way it feeds visible notes.
+    fn hidden_lane_channels_are_parsed_but_never_scheduled() {
+        // 31-39 / 41-49 are hidden lanes. beatoraja preloads their samples
+        // (`AbstractAudioDriver` walks `TimeLine.getHiddenNote`) but its play
+        // loop schedules only `TimeLine.getNote` (`BMSPlayer`), so a chart that
+        // mirrors its visible notes into the hidden lanes must not sound every
+        // note twice. [Another7].bme in the audit chart is exactly such a chart:
+        // scheduling the hidden lanes put an extra 1133 notes on top of the
+        // 2566 the reference plays.
         let chart = BmsChart::parse(
             "#BPM 120
 #WAV01 a
 #00031:01
 #00041:01
+#00011:01
 ",
         );
-        assert_eq!(chart.events.len(), 2, "both hidden notes are keysounds");
-        assert_eq!(chart.events[0].channel, 0x31);
-        assert_eq!(chart.events[1].channel, 0x41);
-        assert!(chart.events.iter().all(|e| e.time == 0.0));
+        assert_eq!(chart.events.len(), 1, "only the visible note is scheduled");
+        assert_eq!(chart.events[0].channel, 0x11);
+        assert_eq!(chart.hidden.len(), 2, "both hidden hits are kept");
+        // lanes come out of a `HashMap`, so the two are compared as a set
+        let mut lanes: Vec<u8> = chart.hidden.iter().map(|e| e.channel).collect();
+        lanes.sort_unstable();
+        assert_eq!(lanes, vec![0x31, 0x41]);
+        assert!(chart.hidden.iter().all(|e| e.time == 0.0));
+    }
+
+    #[test]
+    fn a_long_note_pair_keeps_the_wav_of_each_end() {
+        // both ends sound, each with the wav its own object names: LR2's
+        // JudgeManager replays the keysound at the tail and play0 restarts it,
+        // so the two ends are independent samples, not one sliced voice
+        let chart = BmsChart::parse(
+            "#BPM 120
+#WAV01 a.wav
+#WAV02 b.wav
+#00051:0102
+#00061:0304
+",
+        );
+        assert_eq!(chart.held.len(), 2, "one held note per channel");
+        // lanes come out of a `HashMap`, so the pairs are compared as a set
+        let mut pairs: Vec<(u32, Option<u32>)> = chart
+            .held
+            .iter()
+            .map(|span| (span.start_sound, span.end_sound))
+            .collect();
+        pairs.sort_unstable();
+        assert_eq!(pairs, vec![(1, Some(2)), (3, Some(4))]);
+        assert!(
+            chart.held.iter().all(|span| span.end > span.start),
+            "the tail lands after the head"
+        );
+        assert!(
+            chart.events.is_empty(),
+            "long-note hits are not one-shot events"
+        );
     }
 
     #[test]
@@ -570,5 +802,123 @@ mod bms {
         assert_eq!(chart.applied_stops, 0, "no channel 09 uses #STOP01");
         // `bpm_changes` counts inline channel-03 changes, and there are none
         assert_eq!(chart.bpm_changes, 0);
+    }
+
+    /// Trailing inaudible noise must not extend the chart: an Ogg Vorbis sample
+    /// can keep a dither floor for seconds after its music stops.
+    #[test]
+    fn trailing_noise_does_not_extend_the_chart() {
+        use crate::audio::pcm::PcmTable;
+        use crate::bms::BmsSong;
+
+        let dir = std::env::temp_dir().join("bmsnt_trailing_noise");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let rate = 48_000usize;
+        let frames = rate * 2;
+        let mut wav_bytes = Vec::with_capacity(44 + frames * 4);
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&(36u32 + frames as u32 * 4).to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVEfmt ");
+        wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&2u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&(rate as u32).to_le_bytes());
+        wav_bytes.extend_from_slice(&(rate as u32 * 4).to_le_bytes());
+        wav_bytes.extend_from_slice(&4u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+        wav_bytes.extend_from_slice(b"data");
+        wav_bytes.extend_from_slice(&(frames as u32 * 4).to_le_bytes());
+        // half a second of music, then one and a half seconds of one-LSB dither
+        for frame in 0..frames {
+            let value: i16 = if frame < rate / 2 {
+                8000
+            } else if frame % 2 == 0 {
+                1
+            } else {
+                -1
+            };
+            for _ in 0..2 {
+                wav_bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        std::fs::write(dir.join("a.wav"), &wav_bytes).expect("wav");
+        let path = dir.join("t.bms");
+        std::fs::write(
+            &path,
+            "#BPM 120
+#WAV01 a.wav
+#00011:01
+",
+        )
+        .expect("write chart");
+
+        let table = PcmTable::with_capacity(8);
+        let song = BmsSong::load(&path, &table).expect("load");
+        let end = song.audio_end_time();
+        assert!(
+            (end - 0.55).abs() < 0.1,
+            "the chart must end with the music, not with the noise, got {end}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The progress bar and the transport run to the end of the last sample, not to
+    /// the last note: a backing track starting under the final note keeps playing
+    /// after it, and the bar must not stop early.
+    #[test]
+    fn the_chart_length_includes_the_tail_of_the_last_sample() {
+        use crate::audio::pcm::PcmTable;
+        use crate::bms::BmsSong;
+
+        let dir = std::env::temp_dir().join("bmsnt_audio_end_tail");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        // 3 s of 16-bit stereo silence is enough: only its length matters
+        let frames = 48_000 * 3;
+        let mut wav_bytes = Vec::with_capacity(44 + frames * 4);
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&(36u32 + frames as u32 * 4).to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVEfmt ");
+        wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&2u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&48_000u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav_bytes.extend_from_slice(&4u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+        wav_bytes.extend_from_slice(b"data");
+        wav_bytes.extend_from_slice(&(frames as u32 * 4).to_le_bytes());
+        // a quiet but audible tone for the whole 3 s: -44 dBFS, above the
+        // -60 dBFS floor `audible_frames` uses
+        wav_bytes.resize(44 + frames * 4, 0);
+        for frame in 0..frames {
+            let at = 44 + frame * 4;
+            wav_bytes[at..at + 2].copy_from_slice(&200i16.to_le_bytes());
+            wav_bytes[at + 2..at + 4].copy_from_slice(&200i16.to_le_bytes());
+        }
+        std::fs::write(dir.join("a.wav"), &wav_bytes).expect("wav");
+        let path = dir.join("t.bms");
+        std::fs::write(
+            &path,
+            "#BPM 120
+#WAV01 a.wav
+#00111:01
+",
+        )
+        .expect("write chart");
+
+        let table = PcmTable::with_capacity(8);
+        let song = BmsSong::load(&path, &table).expect("load");
+        // the note sits at 2 s (measure 1 at 120 BPM) and the sample lasts 3 s
+        assert!(
+            (song.chart.last_event_time() - 2.0).abs() < 1e-9,
+            "{}",
+            song.chart.last_event_time()
+        );
+        let end = song.audio_end_time();
+        assert!(
+            (end - 5.0).abs() < 0.02,
+            "the sample tail must extend the chart length, got {end}"
+        );
+        std::fs::remove_file(&path).ok();
     }
 }

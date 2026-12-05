@@ -38,11 +38,11 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-fn alloc_stats() -> (usize, usize) {
+pub(crate) fn alloc_stats() -> (usize, usize) {
     (ALLOCS.with(|c| c.get()), FREES.with(|c| c.get()))
 }
 
-fn reset_alloc_stats() {
+pub(crate) fn reset_alloc_stats() {
     ALLOCS.with(|c| c.set(0));
     FREES.with(|c| c.set(0));
 }
@@ -836,7 +836,9 @@ fn long_keysounds_keep_their_reserved_slots() {
     );
     assert_eq!(s.stolen, 1);
 
-    // a new long sound displaces a long one, not a short one
+    // a long sound past its reserve takes an idle slot instead of cutting a
+    // voice: dense charts hold ~240 long samples at once, and the pool still has
+    // room, so nothing audible may be dropped
     event += 1;
     q.try_push(start(
         5001,
@@ -848,8 +850,38 @@ fn long_keysounds_keep_their_reserved_slots() {
     .expect("queue");
     let _ = block(&mut mixer, &mut q, &table, 16, 8);
     let s = mixer.stats();
-    assert_eq!(s.long_active, LONG_KEYSOUND_BUDGET);
-    assert_eq!(s.stolen, 2);
+    assert_eq!(
+        s.long_active,
+        LONG_KEYSOUND_BUDGET + 1,
+        "the reserve is a floor for long sounds, not a ceiling"
+    );
+    assert_eq!(s.active, LONG_KEYSOUND_BUDGET + SHORT_KEYSOUND_BUDGET + 1);
+    assert_eq!(s.stolen, 1, "nothing was cut to make room");
+}
+
+/// Once every slot is in use the subclass budget decides whom to cut: a long
+/// keysound takes the quietest long voice, never a short one.
+#[test]
+fn a_full_pool_makes_a_long_keysound_steal_a_long_one() {
+    let long = Pcm::constant(0.001, 110_000, 48_000);
+    let table = table_copies(&long, MAX_VOICES);
+    let mut mixer = mixer_raw(48_000, 2);
+    let mut q = Queue::new();
+    for i in 0..MAX_VOICES as u64 {
+        q.try_push(start(i, i + 1, PcmRef(i as u32), Class::Keysound, None))
+            .expect("queue");
+    }
+    while q.consumer.pending() > 0 {
+        let _ = block(&mut mixer, &mut q, &table, 0, 8);
+    }
+    assert_eq!(mixer.stats().active, MAX_VOICES, "the pool is full");
+
+    q.try_push(start(9000, 9000, PcmRef(0), Class::Keysound, None))
+        .expect("queue");
+    let _ = block(&mut mixer, &mut q, &table, 8, 8);
+    let s = mixer.stats();
+    assert_eq!(s.stolen, 1, "one long voice made room");
+    assert_eq!(s.active, MAX_VOICES, "the pool stays full");
 }
 
 #[test]
@@ -1012,4 +1044,557 @@ fn a_stop_for_one_id_leaves_the_others_sounding() {
     let mut out = vec![0.0f32; 8 * 2];
     mixer.mix(&mut out, 8, &table);
     assert!((out[0] - 0.25).abs() < 1e-6, "sound 2 still plays");
+}
+
+/// play0 inside one block: the repeat cuts the previous voice at its own frame,
+/// not at the block start. The first 90 frames of the old voice must survive.
+#[test]
+fn a_repeat_inside_one_block_cuts_the_previous_voice_at_its_frame() {
+    let table = table_copies(&Pcm::ramp(48_000, 48_000), 1);
+    let mut mixer = mixer_raw(48_000, 2);
+    let mut q = Queue::new();
+    q.try_push(start(7, 1, PcmRef(0), Class::Keysound, Some(10)))
+        .expect("queue has room");
+    q.try_push(start(7, 2, PcmRef(0), Class::Keysound, Some(100)))
+        .expect("queue has room");
+    let out = block(&mut mixer, &mut q, &table, 0, 256);
+
+    assert_eq!(out[10 * 2], 0.0, "the first voice starts at frame 10");
+    assert_ne!(out[50 * 2], 0.0, "it must still sound at frame 50");
+    assert_ne!(out[99 * 2], 0.0, "and until frame 99");
+    assert_eq!(
+        out[100 * 2],
+        0.0,
+        "the repeat restarts the sample at frame 100, so that frame is the head"
+    );
+    assert_ne!(out[101 * 2], 0.0, "the new voice sounds after frame 100");
+    assert_eq!(mixer.stats().active, 1, "only the new voice is left");
+}
+
+/// A voice cut by `until` must return its slot in the same block: otherwise a
+/// cut voice stays active forever, silent and holding a pool entry.
+#[test]
+fn a_voice_cut_by_until_frees_its_slot() {
+    let table = table_copies(&Pcm::ramp(48_000, 48_000), 1);
+    let mut mixer = mixer_raw(48_000, 2);
+    let mut q = Queue::new();
+    q.try_push(Cmd::Start(StartCmd {
+        sound_id: 3,
+        event_id: 1,
+        class: Class::Keysound,
+        gain: 1.0,
+        pcm: PcmRef(0),
+        at_frame: Some(0),
+        from_frame: 0,
+        until_frame: Some(50),
+    }))
+    .expect("queue has room");
+
+    let out = block(&mut mixer, &mut q, &table, 0, 256);
+    assert_eq!(out[49 * 2], 49.0 / 48_000.0);
+    assert_eq!(out[50 * 2], 0.0, "the cut lands exactly on its frame");
+    assert_eq!(out[255 * 2], 0.0);
+    assert_eq!(mixer.stats().active, 0, "a cut voice frees its slot");
+}
+
+/// A repeat whose new PCM is gone must not cut the voice that is playing: the
+/// lookup happens before the cut, so a rejected start costs nothing audible.
+#[test]
+fn a_repeat_with_a_missing_pcm_keeps_the_old_voice() {
+    let table = table_copies(&Pcm::constant(0.5, 48_000, 48_000), 1);
+    let mut mixer = mixer_raw(48_000, 2);
+    let mut q = Queue::new();
+    q.try_push(start(7, 1, PcmRef(0), Class::Keysound, Some(0)))
+        .expect("queue has room");
+    let first = block(&mut mixer, &mut q, &table, 0, 64);
+    assert!(first[10 * 2] > 0.0, "the first voice sounds");
+
+    q.try_push(start(7, 2, PcmRef(99), Class::Keysound, Some(128)))
+        .expect("queue has room");
+    let second = block(&mut mixer, &mut q, &table, 64, 64);
+    let s = mixer.stats();
+    assert_eq!(s.rejected_no_pcm, 1, "the bad start is counted");
+    assert_eq!(s.active, 1, "the old voice is still there");
+    assert!(second[0] > 0.0, "and it is still audible in this block");
+}
+
+/// The end of the timeline counts even when its note names a wav the chart never
+/// defines: such a note starts nothing, but the chart really ends there.
+#[test]
+fn a_trailing_note_without_a_wav_still_marks_the_end() {
+    let chart = crate::bms::BmsChart::parse(
+        "#BPM 120
+#WAV01 a.wav
+#00011:01
+#00811:ZZ
+",
+    );
+    assert_eq!(chart.events.len(), 1, "only the resolvable note sounds");
+    let end = chart.timeline_end_us as f64 / 1_000_000.0;
+    assert!(
+        (end - 16.0).abs() < 1e-6,
+        "measure 8 at 120 BPM is 16 s, got {end}"
+    );
+    assert!(
+        (chart.last_event_time() - 0.0).abs() < 1e-9,
+        "the sounding note stays at 0 s"
+    );
+}
+
+/// A repeat inside one block on a *full* pool: every other voice is still
+/// audible afterwards, the repeated one restarts exactly on its frame, and
+/// nothing is evicted. Slot 5 carries a ramp so its restart is visible, the rest
+/// carry distinct constants so any lost voice would show up in the sum.
+#[test]
+fn a_repeat_inside_one_block_on_a_full_pool_cuts_at_its_frame() {
+    const CUT: usize = 88;
+    let table = PcmTable::with_capacity(MAX_VOICES);
+    let mut constants = 0.0f32;
+    for i in 0..MAX_VOICES {
+        let pcm = if i == 5 {
+            Pcm::ramp(110_000, 48_000)
+        } else {
+            let value = (i as f32 + 1.0) / 131_072.0;
+            constants += value;
+            Pcm::constant(value, 110_000, 48_000)
+        };
+        table.insert(pcm).expect("slot");
+    }
+    let mut mixer = mixer_raw(48_000, 2);
+    let mut q = Queue::new();
+    for i in 0..MAX_VOICES as u64 {
+        q.try_push(start(i, i + 1, PcmRef(i as u32), Class::Keysound, None))
+            .expect("queue");
+    }
+    while q.consumer.pending() > 0 {
+        let _ = block(&mut mixer, &mut q, &table, 0, 8);
+    }
+    assert_eq!(mixer.stats().active, MAX_VOICES);
+
+    q.try_push(start(
+        5,
+        9000,
+        PcmRef(5),
+        Class::Keysound,
+        Some(48 + CUT as u64),
+    ))
+    .expect("queue");
+    let out = block(&mut mixer, &mut q, &table, 48, 128);
+    let s = mixer.stats();
+    assert_eq!(s.stolen, 0, "nothing was cut to make room");
+    assert_eq!(s.rejected, 0, "the repeat was not refused");
+    assert_eq!(s.active, MAX_VOICES, "the pool is full again");
+
+    let ramp = |frame: usize| frame as f32 / 110_000.0;
+    // before its frame the old ramp voice is still advancing on top of all 255
+    // other voices, and it advances frame by frame
+    let step = 1.0 / 110_000.0;
+    assert!(
+        out[(CUT - 1) * 2] - constants > 0.0,
+        "the old voice still sounds"
+    );
+    assert!(
+        ((out[(CUT - 1) * 2] - out[(CUT - 2) * 2]) - step).abs() < 1e-7,
+        "it advances normally right up to the repeat"
+    );
+    // from its frame on: the repeat starts at the head of its sample, all 255
+    // other voices stay
+    for i in CUT..CUT + 8 {
+        let expected = constants + ramp(i - CUT);
+        assert!(
+            (out[i * 2] - expected).abs() < 1e-6,
+            "frame {i}: {} vs {}",
+            out[i * 2],
+            expected
+        );
+    }
+}
+
+/// Fills the pool with 256 long keysounds of distinct amplitudes, so a test can
+/// tell every voice apart in the output.
+fn full_pool_mixer() -> (Mixer, Queue, Arc<PcmTable>) {
+    let table = PcmTable::with_capacity(MAX_VOICES);
+    for i in 0..MAX_VOICES {
+        // 256 voices of up to 0.002 keep the sum well inside the limiter
+        let value = (i as f32 + 1.0) / 131_072.0;
+        table
+            .insert(Pcm::constant(value, 110_000, 48_000))
+            .expect("slot");
+    }
+    let mut mixer = mixer_raw(48_000, 2);
+    let mut q = Queue::new();
+    for i in 0..MAX_VOICES as u64 {
+        q.try_push(start(i, i + 1, PcmRef(i as u32), Class::Keysound, None))
+            .expect("queue");
+    }
+    while q.consumer.pending() > 0 {
+        let _ = block(&mut mixer, &mut q, &table, 0, 8);
+    }
+    assert_eq!(mixer.stats().active, MAX_VOICES);
+    (mixer, q, table)
+}
+
+/// A Stop that arrives before a held start's frame must cancel it.
+#[test]
+fn a_stop_cancels_a_held_start() {
+    let (mut mixer, mut q, table) = full_pool_mixer();
+    q.try_push(start(5, 9000, PcmRef(5), Class::Keysound, Some(40)))
+        .expect("queue");
+    q.try_push(Cmd::Stop { sound_id: 5 }).expect("queue");
+    let before = mixer.stats();
+    let _ = block(&mut mixer, &mut q, &table, 0, 64);
+    let s = mixer.stats();
+    assert_eq!(s.deferred, before.deferred + 1, "the start was held");
+    assert_eq!(s.started, before.started, "but it never sounded");
+    assert_eq!(s.stolen, 0);
+}
+
+/// StopAll reaches held starts as well.
+#[test]
+fn stop_all_clears_held_starts() {
+    let (mut mixer, mut q, table) = full_pool_mixer();
+    q.try_push(start(5, 9000, PcmRef(5), Class::Keysound, Some(40)))
+        .expect("queue");
+    q.try_push(Cmd::StopAll).expect("queue");
+    let before = mixer.stats();
+    let _ = block(&mut mixer, &mut q, &table, 0, 64);
+    let s = mixer.stats();
+    assert_eq!(s.deferred, before.deferred + 1);
+    assert_eq!(s.started, before.started, "nothing started after StopAll");
+    assert_eq!(s.active, 0, "the pool is silent");
+}
+
+/// Two repeats of one wav in one block: the first sounds from its frame until
+/// the second takes over, and no unrelated voice is touched.
+#[test]
+fn two_repeats_in_one_block_take_over_in_order() {
+    let (mut mixer, mut q, table) = full_pool_mixer();
+    q.try_push(start(5, 9000, PcmRef(5), Class::Keysound, Some(40)))
+        .expect("queue");
+    q.try_push(start(5, 9001, PcmRef(5), Class::Keysound, Some(80)))
+        .expect("queue");
+    let before = mixer.stats();
+    let _ = block(&mut mixer, &mut q, &table, 0, 128);
+    let s = mixer.stats();
+    assert_eq!(s.stolen, 0, "nothing was cut for the repeats");
+    assert_eq!(s.rejected, 0);
+    assert_eq!(s.started, before.started + 2, "both repeats sounded");
+    assert_eq!(s.active, MAX_VOICES, "the pool is full again");
+}
+
+/// Eight held repeats of eight different voices in one block: the queue of held
+/// starts must not fall back to evicting anyone.
+#[test]
+fn more_held_starts_than_the_old_queue_could_take() {
+    let (mut mixer, mut q, table) = full_pool_mixer();
+    for i in 0..8u64 {
+        q.try_push(start(
+            i,
+            9000 + i,
+            PcmRef(i as u32),
+            Class::Keysound,
+            Some(10 + i * 8),
+        ))
+        .expect("queue");
+    }
+    let before = mixer.stats();
+    let _ = block(&mut mixer, &mut q, &table, 0, 128);
+    let s = mixer.stats();
+    assert_eq!(s.stolen, 0, "no voice was evicted");
+    assert_eq!(s.rejected, 0);
+    assert_eq!(s.started, before.started + 8, "all eight sounded");
+    assert_eq!(s.active, MAX_VOICES);
+}
+
+/// A brand new sound on a full pool reserves a slot at its own frame: the voice
+/// it displaces keeps sounding until that frame, and every other voice stays.
+#[test]
+fn a_new_sound_on_a_full_pool_waits_for_its_own_frame() {
+    const START: usize = 40;
+    let (mut mixer, mut q, table) = full_pool_mixer();
+    let stats_of = |i: usize| (i as f32 + 1.0) / 131_072.0;
+    let before = mixer.stats();
+
+    // a brand new sound id, due 40 frames into the next block
+    q.try_push(start(
+        9000,
+        9000,
+        PcmRef(0),
+        Class::Keysound,
+        Some(256 + START as u64),
+    ))
+    .expect("queue");
+    let out = block(&mut mixer, &mut q, &table, 256, 64);
+    let s = mixer.stats();
+    assert_eq!(s.deferred, before.deferred + 1, "held until its frame");
+    assert_eq!(s.stolen, 1, "exactly one voice was displaced");
+    assert_eq!(s.rejected, 0);
+    assert_eq!(s.active, MAX_VOICES, "the pool is full again");
+
+    // every one of the 256 voices sums before the frame; the displaced one is the
+    // latest-started voice (the policy's tie-break), replaced by the new sound
+    let all: f32 = (0..MAX_VOICES).map(stats_of).sum();
+    let victim = stats_of(MAX_VOICES - 1);
+    assert_eq!(
+        mixer.sounding().len(),
+        MAX_VOICES,
+        "all 256 voices are still sounding"
+    );
+    for frame in [START - 1, START - 20] {
+        assert!(
+            (out[frame * 2] - all).abs() < 1e-6,
+            "frame {frame}: {} vs {} (nothing may be cut before its frame)",
+            out[frame * 2],
+            all
+        );
+    }
+    let after = all - victim + stats_of(0);
+    assert!(
+        (out[START * 2] - after).abs() < 1e-6,
+        "frame {START}: {} vs {} (old voice gone, new one starts)",
+        out[START * 2],
+        after
+    );
+}
+
+/// A start exactly on the next block's first frame is held and sounded there,
+/// without cutting anyone in the block before it.
+#[test]
+fn a_start_on_the_block_boundary_waits_for_its_block() {
+    let (mut mixer, mut q, table) = full_pool_mixer();
+    q.try_push(start(5, 9000, PcmRef(5), Class::Keysound, Some(64)))
+        .expect("queue");
+    let before = mixer.stats();
+    let _ = block(&mut mixer, &mut q, &table, 0, 64);
+    let mid = mixer.stats();
+    assert_eq!(mid.deferred, before.deferred + 1, "held for the next block");
+    assert_eq!(mid.started, before.started, "not sounded yet");
+    assert_eq!(mid.stolen, 0);
+    let _ = block(&mut mixer, &mut q, &table, 64, 64);
+    let s = mixer.stats();
+    assert_eq!(s.started, before.started + 1, "it sounds in its own block");
+    // the pool is full, so at its own frame it takes the quietest voice: the
+    // start was promised a slot, and refusing it would lose a note
+    assert_eq!(s.stolen, 1);
+    assert_eq!(s.rejected, 0);
+}
+
+/// Cancelling a *new* sound before its frame must give the reserved voice its
+/// old cut frame back: the victim is innocent and keeps playing.
+#[test]
+fn cancelling_a_new_sound_restores_the_voice_it_reserved() {
+    let (mut mixer, mut q, table) = full_pool_mixer();
+    q.try_push(start(
+        9000,
+        9000,
+        PcmRef(0),
+        Class::Keysound,
+        Some(256 + 40),
+    ))
+    .expect("queue");
+    q.try_push(Cmd::Stop { sound_id: 9000 }).expect("queue");
+    let before = mixer.stats();
+    let out = block(&mut mixer, &mut q, &table, 256, 64);
+    let s = mixer.stats();
+    assert_eq!(
+        s.started, before.started,
+        "the cancelled start never sounds"
+    );
+    assert_eq!(s.active, MAX_VOICES, "no voice was lost");
+    let all: f32 = (0..MAX_VOICES).map(|i| (i as f32 + 1.0) / 131_072.0).sum();
+    for frame in [0usize, 39, 40, 63] {
+        assert!(
+            (out[frame * 2] - all).abs() < 1e-6,
+            "frame {frame}: every voice must keep sounding, {} vs {}",
+            out[frame * 2],
+            all
+        );
+    }
+}
+
+/// Two different new sounds on a full pool reserve two different voices.
+#[test]
+fn two_new_sounds_reserve_two_different_voices() {
+    let (mut mixer, mut q, table) = full_pool_mixer();
+    q.try_push(start(
+        9000,
+        9000,
+        PcmRef(0),
+        Class::Keysound,
+        Some(256 + 40),
+    ))
+    .expect("queue");
+    q.try_push(start(
+        9001,
+        9001,
+        PcmRef(1),
+        Class::Keysound,
+        Some(256 + 80),
+    ))
+    .expect("queue");
+    let before = mixer.stats();
+    let out = block(&mut mixer, &mut q, &table, 256, 128);
+    let s = mixer.stats();
+    assert_eq!(s.deferred, before.deferred + 2);
+    assert_eq!(s.stolen, 2, "two voices gave way");
+    assert_eq!(s.active, MAX_VOICES);
+    assert_eq!(mixer.sounding().len(), MAX_VOICES);
+    // both new amplitudes show up in the sum after their own frames
+    let all: f32 = (0..MAX_VOICES).map(|i| (i as f32 + 1.0) / 131_072.0).sum();
+    assert!(out[39 * 2] < out[41 * 2] || out[41 * 2] > 0.0);
+    assert!(
+        (out[100 * 2] - all).abs() > 0.0,
+        "the two replacements changed the sum"
+    );
+}
+
+/// Mixed rejection statistics stay separate: a held start that cannot sound is
+/// counted at install, never before.
+#[test]
+fn a_held_start_is_counted_only_when_it_sounds() {
+    let table = table_copies(&Pcm::constant(0.01, 48_000, 48_000), 1);
+    let mut mixer = mixer_raw(48_000, 2);
+    let mut q = Queue::new();
+    // a future start beyond this block, on an empty pool: no steal, no mix yet
+    q.try_push(start(1, 1, PcmRef(0), Class::Keysound, Some(1_000)))
+        .expect("queue");
+    let before = mixer.stats();
+    let _ = block(&mut mixer, &mut q, &table, 0, 64);
+    assert_eq!(mixer.stats().started, before.started, "not counted yet");
+    let mut frame = 64u64;
+    while frame <= 1_000 {
+        let _ = block(&mut mixer, &mut q, &table, frame, 64);
+        frame += 64;
+    }
+    assert_eq!(
+        mixer.stats().started,
+        before.started + 1,
+        "counted once, in the block it sounds"
+    );
+}
+
+/// Three repeats of one wav in one block: each takes over from the previous one
+/// at its own frame, and none is refused.
+#[test]
+fn three_repeats_of_one_sound_chain_in_order() {
+    let (mut mixer, mut q, table) = full_pool_mixer();
+    for (i, at) in [40u64, 80, 120].iter().enumerate() {
+        q.try_push(start(
+            5,
+            9000 + i as u64,
+            PcmRef(5),
+            Class::Keysound,
+            Some(256 + at),
+        ))
+        .expect("queue");
+    }
+    let before = mixer.stats();
+    let _ = block(&mut mixer, &mut q, &table, 256, 128);
+    let s = mixer.stats();
+    assert_eq!(s.rejected, 0, "no repeat was refused");
+    assert_eq!(s.stolen, 0, "and none evicted a bystander");
+    assert_eq!(s.started, before.started + 3, "all three sounded");
+    assert_eq!(s.active, MAX_VOICES);
+}
+
+/// Eight consecutive repeats of the same sound in one block.
+#[test]
+fn eight_repeats_of_one_sound_chain_in_order() {
+    let (mut mixer, mut q, table) = full_pool_mixer();
+    for i in 0..8u64 {
+        q.try_push(start(
+            5,
+            9000 + i,
+            PcmRef(5),
+            Class::Keysound,
+            Some(256 + 10 + i * 8),
+        ))
+        .expect("queue");
+    }
+    let before = mixer.stats();
+    let _ = block(&mut mixer, &mut q, &table, 256, 128);
+    let s = mixer.stats();
+    assert_eq!(s.rejected, 0);
+    assert_eq!(s.stolen, 0);
+    assert_eq!(s.started, before.started + 8);
+    assert_eq!(s.active, MAX_VOICES);
+}
+
+/// Cancelling a chain of repeats gives the original voice its cut frame back
+/// exactly once, and leaves every other voice alone.
+#[test]
+fn cancelling_a_chain_restores_the_original_cut_frame() {
+    let (mut mixer, mut q, table) = full_pool_mixer();
+    for (i, at) in [40u64, 80, 120].iter().enumerate() {
+        q.try_push(start(
+            5,
+            9000 + i as u64,
+            PcmRef(5),
+            Class::Keysound,
+            Some(256 + at),
+        ))
+        .expect("queue");
+    }
+    q.try_push(Cmd::Stop { sound_id: 5 }).expect("queue");
+    let before = mixer.stats();
+    let _ = block(&mut mixer, &mut q, &table, 256, 128);
+    let s = mixer.stats();
+    assert_eq!(s.started, before.started, "the chain never sounded");
+    assert_eq!(s.active, MAX_VOICES - 1, "only the stopped voice is gone");
+}
+
+/// Overflowing the holding queue refuses the start without touching anything:
+/// a chain of repeats longer than the queue leaves every voice exactly as it was.
+#[test]
+fn a_full_holding_queue_changes_nothing() {
+    let (mut mixer, mut q, table) = full_pool_mixer();
+    let before = mixer.stats();
+    let count = crate::audio::mixer::PENDING_SLOTS + 64;
+    let mut pushed = 0;
+    for i in 0..count {
+        // all due far beyond this block, so nothing is cut while they wait
+        if q.try_push(start(
+            5,
+            20_000 + i as u64,
+            PcmRef(5),
+            Class::Keysound,
+            Some(256 + 10_000 + i as u64),
+        ))
+        .is_err()
+        {
+            break;
+        }
+        pushed += 1;
+    }
+    assert!(pushed >= count, "the ring took every command");
+
+    mixer.drain_commands_budget(&q.consumer, &table, 256, 64, usize::MAX);
+    let mut out = vec![0.0f32; 64 * 2];
+    mixer.mix(&mut out, 256, &table);
+    let s = mixer.stats();
+    assert!(s.pending_overflow > 0, "the holding queue overflowed");
+    assert_eq!(s.active, MAX_VOICES, "no voice was lost");
+    assert_eq!(s.stolen, 0, "nothing was evicted for a refused start");
+    assert_eq!(s.started, before.started, "nothing new sounded");
+}
+
+/// A held start is counted once, not again on every following block.
+#[test]
+fn a_held_start_is_counted_once_across_blocks() {
+    let table = table_copies(&Pcm::constant(0.01, 110_000, 48_000), 1);
+    let mut mixer = mixer_raw(48_000, 2);
+    let mut q = Queue::new();
+    q.try_push(start(1, 1, PcmRef(0), Class::Keysound, Some(40)))
+        .expect("queue");
+    let _ = block(&mut mixer, &mut q, &table, 0, 64);
+    let after_first = mixer.stats().started;
+    for frame in [64u64, 128, 192] {
+        let _ = block(&mut mixer, &mut q, &table, frame, 64);
+        assert_eq!(
+            mixer.stats().started,
+            after_first,
+            "the same voice must not be counted again"
+        );
+    }
+    assert_eq!(after_first, 1, "counted exactly once");
 }

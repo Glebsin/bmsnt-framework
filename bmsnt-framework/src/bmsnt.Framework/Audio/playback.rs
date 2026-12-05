@@ -485,6 +485,18 @@ impl Playback {
         self.floor = None;
     }
 
+    /// Park the transport on `chart_frame` without cutting what is still
+    /// sounding. The chart is over, but the tails of its last notes have to ring
+    /// out — `stop_now` silences them at once, which is right for leaving a
+    /// scene and wrong at the end of the last measure.
+    pub fn park(&mut self, chart_frame: u64) {
+        self.paused_frame = chart_frame;
+        self.next = self.first_event_at(chart_frame);
+        self.carry = None;
+        self.floor = Some(chart_frame);
+        self.state = State::Paused;
+    }
+
     /// Jump to a chart position. Only a running transport keeps running: from
     /// `Playing` playback continues at the target, from `Paused` or `Stopped` it
     /// stays silent on the new position and waits for PLAY. A seek never starts
@@ -535,6 +547,7 @@ impl Playback {
 
     /// Finish whatever transition is waiting for its silence frame. Call once
     /// per tick, before [`pump`](Self::pump).
+    #[hotpath::measure]
     pub fn advance(&mut self, now: Now) {
         let settled = |playback: &Self, now: Now, barrier: u64| -> Option<u64> {
             let from_head = playback.awaited_silence(now, barrier)?;
@@ -627,6 +640,7 @@ impl Playback {
     /// whose sample has not finished yet, started at the source frame the
     /// target lands on. Without this a seek drops every tail that began
     /// earlier, and the mix after the jump is thinner than the real track.
+    #[hotpath::measure]
     fn carry_across(&mut self, sink: &mut impl Sink, now: Now, target: u64) {
         let rate = self.sample_rate.max(1);
         let at = now.played + self.continue_lead_frames(now);
@@ -691,6 +705,7 @@ impl Playback {
 
     /// Queue everything that is due. A full ring leaves the cursor where it is,
     /// so the next tick retries the same event.
+    #[hotpath::measure]
     pub fn pump(&mut self, sink: &mut impl Sink, now: Now) {
         if let Some(target) = self.carry.take() {
             self.carry_across(sink, now, target);

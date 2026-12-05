@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+# stb_vorbis in Rust: the decoder beatoraja's live path uses
+rustb-vorbis = "0.3"
 anyhow = "1"
 tracy-client = { version = "0.19", optional = true, default-features = false, features = ["enable", "broadcast"] }
 ash = { package = "pixelforge-ash", version = "0.38.1" }
@@ -36,6 +38,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 symphonia = { version = "0.6.1", features = ["ogg", "vorbis", "wav", "pcm", "mp3", "flac"] }
+# Profiling is opt-in: the crate is always present so the attributes resolve,
+# but without a `hotpath*` feature every macro is a no-op and none of its own
+# dependencies are compiled, so shipped builds are unchanged.
+hotpath = "0.33"
 
 [[bin]]
 name = "bmsnt_test_browser"
@@ -48,8 +54,19 @@ name = "bmsnt_audio_probe"
 path = "src/bin/bmsnt_audio_probe/main.rs"
 required-features = ["audio-probe"]
 
+[dev-dependencies]
+# the Mixer::mix baseline: a benchmark, never a shipped dependency
+criterion = { version = "0.5", default-features = false }
+
+[[bench]]
+name = "mixer_mix"
+harness = false
+
 [features]
 audio-probe = []
+hotpath = ["hotpath/hotpath"]
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+hotpath-mcp = ["hotpath", "hotpath/hotpath-mcp"]
 # Tracy profiler integration (CPU zones + frame markers). The build without
 # this feature is bit-for-bit the same as before; with it, the Tracy GUI
 # (https://github.com/wolfpld/tracy) receives frame data over the local port.

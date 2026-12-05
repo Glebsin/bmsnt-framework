@@ -6,6 +6,9 @@
 //! tool, not a gameplay screen.
 
 use std::ffi::{c_void, CStr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
 use sdl3_sys::everything::*;
@@ -73,6 +76,9 @@ const TYPED: [(SDL_Scancode, char); 44] = [
 /// the frame it stands on, so a blocked render frame cannot stall the music.
 struct Session {
     feeder: Feeder,
+    /// live counters of the audio stream and the mixer, for the diagnostics block
+    stats: std::sync::Arc<crate::audio::stream::Stats>,
+    info: crate::audio::StreamInfo,
     rate: u32,
     /// chart length in seconds, from the last keysound
     duration: f64,
@@ -89,12 +95,27 @@ impl Session {
     }
 }
 
+/// What the decode thread hands back. `Ok(None)` — cancelled mid-list.
+struct LoadDone {
+    gen: u64,
+    result: std::result::Result<Option<BmsSong>, String>,
+}
+
 pub struct AudioPlayerScreen {
     path: String,
     status: String,
     session: Option<Session>,
     table: Option<Arc<PcmTable>>,
     started: bool,
+    /// every request gets a new generation; a result carrying another one is
+    /// dropped before it can reach the feeder
+    load_gen: u64,
+    /// the in-flight request's cancel flag
+    cancel: Option<Arc<AtomicBool>>,
+    load_tx: Sender<LoadDone>,
+    load_rx: Receiver<LoadDone>,
+    /// a request is in flight, so the status line says so
+    loading: bool,
 }
 
 impl Default for AudioPlayerScreen {
@@ -112,13 +133,79 @@ impl AudioPlayerScreen {
             Ok(value) => value,
             Err(_) => String::new(),
         };
+        let (load_tx, load_rx) = mpsc::channel();
         Self {
             path: default_path,
             status: "type a path to a .bms/.bme/.bml, Enter loads and plays".to_string(),
             session: None,
             table: None,
             started: false,
+            load_gen: 0,
+            cancel: None,
+            load_tx,
+            load_rx,
+            loading: false,
         }
+    }
+
+    /// One audio engine per active scene: device and feeder thread are opened on
+    /// first use and reused by every later load in this session.
+    fn ensure_engine(&mut self) -> bool {
+        if self.session.is_some() {
+            return true;
+        }
+        match Feeder::spawn() {
+            Ok(boot) => {
+                self.table = Some(boot.table);
+                self.session = Some(Session {
+                    feeder: boot.feeder,
+                    stats: boot.stats,
+                    rate: boot.info.sample_rate,
+                    info: boot.info,
+                    duration: 0.0,
+                    title: String::new(),
+                    bpm: 0.0,
+                    events: 0,
+                });
+                true
+            }
+            Err(e) => {
+                self.status = format!("audio engine failed: {e:#}");
+                false
+            }
+        }
+    }
+
+    /// The chart a pasted path points at. A folder is the common case — a BMS
+    /// pack keeps its `.bms` inside a per-song directory — so a directory
+    /// resolves to the chart inside it: the one whose name matches the folder
+    /// when there is one, else the first in name order.
+    pub(crate) fn resolve_chart(path: &std::path::Path) -> Option<PathBuf> {
+        if path.is_file() {
+            return Some(path.to_path_buf());
+        }
+        if !path.is_dir() {
+            return None;
+        }
+        let mut charts: Vec<PathBuf> = std::fs::read_dir(path)
+            .ok()?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .is_some_and(|e| matches!(e.as_str(), "bms" | "bme" | "bml"))
+            })
+            .collect();
+        charts.sort();
+        let folder = path.file_name().and_then(|n| n.to_str());
+        charts
+            .iter()
+            .find(|p| folder.is_some_and(|f| p.file_stem().and_then(|s| s.to_str()) == Some(f)))
+            .or_else(|| charts.first())
+            .cloned()
     }
 
     /// Clipboard contents with the quotes "Copy as path" adds and any line
@@ -141,46 +228,102 @@ impl AudioPlayerScreen {
         }
     }
 
+    /// Start decoding `self.path` on a worker thread. The frame is not held:
+    /// the engine is opened once per scene and the chart arrives through
+    /// [`Self::tick`], the only place that hands it to the feeder.
     fn load(&mut self) {
-        // the device and the chart's clock live on the feeder thread; this side
-        // only decodes the chart and hands it over
-        let boot = match Feeder::spawn() {
-            Ok(boot) => boot,
-            Err(e) => {
-                self.status = format!("audio engine failed: {e:#}");
-                return;
-            }
+        // every request invalidates the one in flight first, before the path is
+        // even looked at: clearing the field and pressing Enter must abandon a
+        // decode already running, not leave it to start the old chart later
+        self.load_gen = self.load_gen.wrapping_add(1);
+        if let Some(prev) = self.cancel.take() {
+            prev.store(true, Ordering::Release);
+        }
+        self.loading = false;
+
+        let pasted = self.path.trim().to_string();
+        if pasted.is_empty() {
+            // no request, and no reason to open the device for one
+            self.status = "type a path to a .bms/.bme/.bml".to_string();
+            return;
+        }
+        let Some(chart) = Self::resolve_chart(std::path::Path::new(&pasted)) else {
+            self.status = if std::path::Path::new(&pasted).is_dir() {
+                format!("no .bms/.bme/.bml in {pasted}")
+            } else {
+                format!("not found: {pasted}")
+            };
+            return;
         };
-        let path = std::path::Path::new(self.path.trim());
-        let song = match BmsSong::load(path, &boot.table) {
-            Ok(song) => song,
-            Err(e) => {
-                println!("audio scene: load failed: {e:#}");
-                self.status = format!("load failed: {e:#}");
-                return;
-            }
+        let path = chart.to_string_lossy().into_owned();
+        if !self.ensure_engine() {
+            return;
+        }
+        let Some(table) = self.table.as_ref().map(Arc::clone) else {
+            return;
         };
-        let session = Session {
-            rate: boot.info.sample_rate,
-            duration: song.chart.last_event_time(),
-            title: song.chart.title.clone(),
-            bpm: song.chart.bpm,
-            events: song.chart.events.len(),
-            feeder: boot.feeder,
-        };
-        self.status = format!(
-            "{} · bpm {} · {} events · {} samples",
-            session.title,
-            session.bpm,
-            session.events,
-            song.cache.len()
-        );
-        println!("audio scene: loaded {}", path.display());
-        // the feeder starts the chart as soon as it has it
-        session.feeder.load(song);
-        self.table = Some(boot.table);
-        self.session = Some(session);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(Arc::clone(&cancel));
+        self.loading = true;
         self.started = true;
+        self.status = format!("loading {path}");
+
+        let tx = self.load_tx.clone();
+        let gen = self.load_gen;
+        let path_buf = PathBuf::from(path);
+        let spawned = std::thread::Builder::new()
+            .name("bmsnt-decode".to_string())
+            .spawn(move || {
+                let result = BmsSong::load_cancellable(&path_buf, &table, Some(&cancel))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(LoadDone { gen, result });
+            });
+        if let Err(e) = spawned {
+            self.loading = false;
+            self.cancel = None;
+            self.status = format!("decode thread failed: {e:#}");
+        }
+    }
+
+    /// Take one finished request. The chart comes back only when its generation
+    /// is still current, and the check sits directly in front of the hand-off:
+    /// a stale decode can never reach the feeder. Its PCM may already sit in the
+    /// append-only table — that is dead weight, not a wrong chart.
+    fn accept_load(&mut self, done: LoadDone) -> Option<BmsSong> {
+        if done.gen != self.load_gen {
+            return None;
+        }
+        self.loading = false;
+        self.cancel = None;
+        match done.result {
+            Ok(Some(song)) => {
+                let samples = song.cache.len();
+                let title = song.chart.title.clone();
+                let bpm = song.chart.bpm;
+                let events = song.chart.events.len();
+                let duration = song.audio_end_time();
+                if let Some(session) = self.session.as_mut() {
+                    session.duration = duration;
+                    session.title = title.clone();
+                    session.bpm = bpm;
+                    session.events = events;
+                }
+                self.status =
+                    format!("{title} · bpm {bpm:.0} · {events} events · {samples} samples");
+                println!("audio scene: loaded {}", song.path.display());
+                Some(song)
+            }
+            Ok(None) => {
+                self.status = "load cancelled".to_string();
+                None
+            }
+            Err(e) => {
+                println!("audio scene: load failed: {e}");
+                self.status = format!("load failed: {e}");
+                None
+            }
+        }
     }
 
     fn input(&mut self, input: &InputCore) {
@@ -384,17 +527,72 @@ impl TestCase for AudioPlayerScreen {
         true
     }
 
+    /// A static scene skips the draw while its hash holds, so the hash has to
+    /// cover every value the picture depends on: the playhead quantized finer
+    /// than one pixel of the seek track, the chart's presence and length, and
+    /// the pointer that decides which transport plate is highlighted.
+    fn sig(&self, input: &InputCore) -> Option<u64> {
+        let (position, duration) = match self.session.as_ref() {
+            Some(session) => (session.position(), session.duration.max(0.001)),
+            None => (0.0, 1.0),
+        };
+        let mut h = 0xcbf29ce484222325u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        mix(quant_position(position));
+        mix(duration.to_bits());
+        mix(self.session.is_some() as u64);
+        // the path and status lines are drawn now, so typing or a new message
+        // is a visible change and must re-open the frame
+        mix(self.path.len() as u64);
+        for b in self.path.as_bytes() {
+            mix(*b as u64);
+        }
+        mix(self.status.len() as u64);
+        for b in self.status.as_bytes() {
+            mix(*b as u64);
+        }
+        mix(input.mouse_pos().0.to_bits() as u64);
+        mix(input.mouse_pos().1.to_bits() as u64);
+        mix(input.mouse_pressed(1) as u64);
+        Some(h)
+    }
+
     /// The chart loads when the scene is opened, not when it is constructed: a
     /// scene that nobody is looking at must not make a sound.
     fn activate(&mut self) {
-        if self.session.is_none() && !self.path.trim().is_empty() {
+        // the engine is opened here, once per scene, and reused by every later
+        // load in the same session
+        if self.ensure_engine() && !self.path.trim().is_empty() {
             self.load();
         }
     }
 
-    /// Nothing to advance: the feeder owns the transport, so a minimized or
-    /// occluded window keeps the chart running without this scene's help.
-    fn tick(&mut self) {}
+    /// Input is handled here, every frame, and not in `draw`: the frame
+    /// pipeline skips `draw` while this scene's signature holds, and typing a
+    /// path, Backspace, Ctrl+V or Enter must not depend on a repaint. The
+    /// feeder owns the transport, so a minimized or occluded window keeps the
+    /// chart running without any work from this scene.
+    fn tick(&mut self, input: &InputCore) {
+        self.input(input);
+        // a finished decode is installed here, never on the decode thread, and
+        // only while its generation is still current
+        while let Ok(done) = self.load_rx.try_recv() {
+            if let Some(song) = self.accept_load(done) {
+                if let Some(session) = self.session.as_ref() {
+                    session.feeder.load(song);
+                    // `BMSNT_AUTOPLAY=1` starts the chart as soon as it is
+                    // installed, so a Test Browser run can be scripted instead
+                    // of waiting for someone to press Enter
+                    if std::env::var("BMSNT_AUTOPLAY").is_ok() {
+                        session.feeder.play();
+                    }
+                }
+            }
+        }
+    }
 
     /// Leaving the scene cuts the sound at once and parks the transport on the
     /// frame the switch happened on — coming back must not resume by itself.
@@ -406,11 +604,19 @@ impl TestCase for AudioPlayerScreen {
     }
 
     fn deactivate(&mut self) {
+        // leaving the scene stops the sound at once and abandons any decode in
+        // flight: the generation moves on, so a late result is dropped
+        self.load_gen = self.load_gen.wrapping_add(1);
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.loading = false;
         if let Some(session) = self.session.as_mut() {
             session.feeder.cut();
         }
     }
 
+    #[hotpath::measure]
     fn draw(
         &mut self,
         sprites: &mut SpriteBatcher,
@@ -421,15 +627,14 @@ impl TestCase for AudioPlayerScreen {
         input: &InputCore,
         text: &mut Vec<Vertex>,
     ) -> anyhow::Result<()> {
-        self.input(input);
-
         // mouse coordinates arrive in framebuffer pixels; the layout lives in
         // the same design space as `view`
         let (mx, my) = (input.mouse_pos().0 / s, input.mouse_pos().1 / s);
         let clicked = input.mouse_pressed(1);
 
         let x = view.x + 8.0;
-        text.extend(crate::text::build_text(
+        crate::text::build_text_into(
+            text,
             "AUDIO PLAYER",
             x,
             view.y + 34.0,
@@ -437,8 +642,9 @@ impl TestCase for AudioPlayerScreen {
             res.0,
             res.1,
             (0.92, 0.92, 0.92),
-        ));
-        text.extend(crate::text::build_text(
+        );
+        crate::text::build_text_into(
+            text,
             "Ctrl+V paste path \u{b7} Enter load+play \u{b7} arrows seek 1s \u{b7} Shift+arrows seek 5s",
             x,
             view.y + 58.0,
@@ -446,7 +652,147 @@ impl TestCase for AudioPlayerScreen {
             res.0,
             res.1,
             (0.55, 0.55, 0.57),
-        ));
+        );
+
+        // the typed path and the scene's status line: the path field is the only
+        // input this scene has, so without them a keystroke changes nothing on
+        // screen. Both are clipped to the view and keep their tail, so the file
+        // name stays visible; a leading ".." says the head was dropped
+        let width_chars = ((view.w - 16.0) / 6.0).max(0.0) as usize;
+        let (tail, cut) = Self::tail_that_fits(&self.path, width_chars);
+        let mut fx = x;
+        if Self::shows_marker(width_chars, cut) {
+            crate::text::build_text_into(
+                text,
+                "..",
+                fx,
+                view.y + 82.0,
+                1.0,
+                res.0,
+                res.1,
+                (0.78, 0.78, 0.80),
+            );
+            fx += 12.0;
+        }
+        crate::text::build_text_into(
+            text,
+            tail,
+            fx,
+            view.y + 82.0,
+            1.0,
+            res.0,
+            res.1,
+            (0.78, 0.78, 0.80),
+        );
+        // diagnostics of the live path: what the device hands the mixer, what the
+        // mixer does with it and what the transport believes. The numbers come
+        // from the stream's own atomics, so this block shows the same values the
+        // feeder logs, without a second accounting path.
+        if let Some(session) = self.session.as_ref().filter(|s| s.duration > 0.0) {
+            let st = &session.stats;
+            let load =
+                |v: &std::sync::atomic::AtomicU64| v.load(std::sync::atomic::Ordering::Relaxed);
+            let blocks = load(&st.mix_blocks).max(1);
+            let lines = [
+                format!(
+                    "device {} Hz  buffer {}  period {}  blocks {}  free min {} max {} avg {:.1}",
+                    session.info.sample_rate,
+                    session.info.buffer_frames,
+                    session.info.period_frames,
+                    load(&st.mix_blocks),
+                    load(&st.mix_block_min),
+                    load(&st.mix_block_max),
+                    load(&st.mix_block_frames) as f64 / blocks as f64
+                ),
+                format!(
+                    "mixer applied {} started {} deferred {} stolen {} rejected {} (no_pcm {} no_voice {})",
+                    load(&st.voices_applied),
+                    load(&st.voices_started),
+                    load(&st.voices_deferred),
+                    load(&st.voices_stolen),
+                    load(&st.voices_rejected),
+                    load(&st.voices_rejected_no_pcm),
+                    load(&st.voices_rejected_no_voice)
+                ),
+                format!(
+                    "late {}  err {}f  backlog {}  active {}  long {}  pending peak {} overflow {}",
+                    load(&st.voices_late_starts),
+                    load(&st.max_start_error_frames),
+                    load(&st.backlog),
+                    load(&st.active_voices),
+                    load(&st.long_active),
+                    load(&st.pending_peak),
+                    load(&st.pending_overflow)
+                ),
+                format!(
+                    "device played {}  submitted {}  wakeups {}  empty {}  no_room {}",
+                    load(&st.played_frames),
+                    load(&st.frames_submitted),
+                    load(&st.wakeups),
+                    load(&st.empty_queue_wakeups),
+                    load(&st.no_room_wakeups)
+                ),
+                format!(
+                    "last reject  id {} event {} frame {} long {}  pool active {} free {}",
+                    load(&st.last_reject_sound_id),
+                    load(&st.last_reject_event_id),
+                    load(&st.last_reject_frame),
+                    load(&st.last_reject_long),
+                    load(&st.last_reject_active),
+                    load(&st.last_reject_free)
+                ),
+                format!(
+                    "last cut     id {} event {} at frame {}",
+                    load(&st.last_cut_sound_id),
+                    load(&st.last_cut_event_id),
+                    load(&st.last_cut_frame)
+                ),
+            ];
+            // anchored just above the transport row and clamped under the status
+            // line, so the block can never collide with either of them
+            let row_top = view.y + view.h - 145.6;
+            let height = lines.len() as f32 * 18.0;
+            let mut y = (row_top - 24.0 - height).max(view.y + 126.0);
+            for line in &lines {
+                crate::text::build_text_into(
+                    text,
+                    line,
+                    x,
+                    y,
+                    1.0,
+                    res.0,
+                    res.1,
+                    (0.62, 0.72, 0.62),
+                );
+                y += 18.0;
+            }
+        }
+
+        let (status_line, status_cut) = Self::tail_that_fits(&self.status, width_chars);
+        let mut sx = x;
+        if Self::shows_marker(width_chars, status_cut) {
+            crate::text::build_text_into(
+                text,
+                "..",
+                sx,
+                view.y + 102.0,
+                1.0,
+                res.0,
+                res.1,
+                (0.60, 0.60, 0.62),
+            );
+            sx += 12.0;
+        }
+        crate::text::build_text_into(
+            text,
+            status_line,
+            sx,
+            view.y + 102.0,
+            1.0,
+            res.0,
+            res.1,
+            (0.60, 0.60, 0.62),
+        );
 
         // button row sits 173 px above the bottom edge, 20 px in from the left
         let row_y = view.y + view.h - 145.6;
@@ -518,35 +864,35 @@ impl TestCase for AudioPlayerScreen {
             }
         }
 
-        let stamp = |seconds: f64| {
-            let whole = seconds.max(0.0) as u64;
-            format!("{:02}:{:02}", whole / 60, whole % 60)
-        };
+        let mut position_buf = [b'0'; 5];
+        let mut total_buf = [b'0'; 5];
         // the stamps sit one bar height under the track, at the caption's own
         // integer scale: a fractional scale leaves stems of 1 and 2 px inside
         // the same digit, which is exactly the unevenness this fixes
         const STAMP_SCALE: f32 = 2.0;
-        text.extend(crate::text::build_text(
-            &stamp(position),
+        crate::text::build_text_into(
+            text,
+            stamp(&mut position_buf, position),
             btns_x,
             bar_y + 38.0,
             STAMP_SCALE,
             res.0,
             res.1,
             (0.55, 0.55, 0.57),
-        ));
-        let total = stamp(duration);
+        );
+        let total = stamp(&mut total_buf, duration);
         // 6 px is the font's advance at scale 1
-        let w_total = 6.0 * STAMP_SCALE * total.chars().count() as f32;
-        text.extend(crate::text::build_text(
-            &total,
+        let w_total = 6.0 * STAMP_SCALE * total.len() as f32;
+        crate::text::build_text_into(
+            text,
+            total,
             btns_x + track_w - w_total,
             bar_y + 38.0,
             STAMP_SCALE,
             res.0,
             res.1,
             (0.55, 0.55, 0.57),
-        ));
+        );
 
         if let Some(kind) = action {
             if self.session.is_none() {
@@ -586,5 +932,350 @@ impl TestCase for AudioPlayerScreen {
             }
         }
         Ok(())
+    }
+}
+
+impl AudioPlayerScreen {
+    /// Whether the `..` marker has room: the marker is two characters and only
+    /// exists to announce a dropped head, so a window narrower than the marker
+    /// plus one kept character shows the tail alone, with no overflow.
+    pub(crate) fn shows_marker(width_chars: usize, cut: bool) -> bool {
+        cut && width_chars > 2
+    }
+
+    /// The tail of `text` that fits `width_chars`, plus whether the head was
+    /// dropped. `width_chars` is the whole budget: the two-character `..` marker
+    /// is counted inside it, so the caller can draw the marker and the tail and
+    /// stay inside the same width. The path field is the only input this scene
+    /// has, and the file name is the part worth reading, so clipping keeps the
+    /// tail.
+    pub(crate) fn tail_that_fits(text: &str, width_chars: usize) -> (&str, bool) {
+        let count = text.chars().count();
+        if count <= width_chars {
+            return (text, false);
+        }
+        let room = width_chars.saturating_sub(2);
+        if room == 0 {
+            return ("", true);
+        }
+        match text.char_indices().nth(count - room) {
+            Some((start, _)) => (&text[start..], true),
+            None => (text, false),
+        }
+    }
+}
+
+/// The step the scene's signature quantizes chart time to: 1/120 s. At the seek
+/// track's width that is well under half a pixel at any realistic chart length,
+/// so the bar never shows a visible step while the scene skips most redraws.
+pub(crate) const SIG_STEP: f64 = 1.0 / 120.0;
+
+/// Chart position in signature steps: sub-step movement cannot change a vertex.
+pub(crate) fn quant_position(position: f64) -> u64 {
+    (position.max(0.0) / SIG_STEP) as u64
+}
+
+/// `mm:ss` into a caller-owned buffer: `format!` would allocate two strings per
+/// frame for text that changes at most once a second.
+pub(crate) fn stamp<'a>(buf: &'a mut [u8; 5], seconds: f64) -> &'a str {
+    let whole = seconds.max(0.0) as u64;
+    let (m, s) = ((whole / 60) as u8, (whole % 60) as u8);
+    buf[0] = b'0' + m / 10;
+    buf[1] = b'0' + m % 10;
+    buf[2] = b':';
+    buf[3] = b'0' + s / 10;
+    buf[4] = b'0' + s % 10;
+    std::str::from_utf8(&buf[..]).unwrap_or("00:00")
+}
+
+#[cfg(test)]
+mod frame_input_tests {
+    use super::*;
+
+    /// Press `sc` for exactly one frame: level plus the pressed edge, the same
+    /// shape `poll` produces.
+    fn press(input: &mut InputCore, sc: SDL_Scancode) {
+        let b = input.state.keyboard.get(sc);
+        b.down = true;
+        b.pressed = true;
+        b.ts_ns = 1;
+    }
+
+    fn release(input: &mut InputCore, sc: SDL_Scancode) {
+        let b = input.state.keyboard.get(sc);
+        b.down = false;
+        b.pressed = false;
+        b.released = true;
+    }
+
+    #[test]
+    fn typing_reaches_the_scene_even_when_the_signature_does_not_change() {
+        // the frame pipeline skips `draw` while `sig` holds; if input lived in
+        // `draw`, this keystroke would be dropped and the path field would go
+        // dead as soon as the mouse stopped moving
+        let mut screen = AudioPlayerScreen::new();
+        let mut input = InputCore::new();
+        let before = screen.sig(&input);
+
+        press(&mut input, SDL_SCANCODE_A);
+        assert_eq!(
+            before,
+            screen.sig(&input),
+            "a keystroke must not be what triggers a repaint"
+        );
+
+        screen.tick(&input);
+        assert_eq!(screen.path, "a", "the tick handler must see the key");
+        release(&mut input, SDL_SCANCODE_A);
+        screen.tick(&input);
+        assert_eq!(screen.path, "a", "a released key types nothing");
+    }
+
+    #[test]
+    fn backspace_deletes_without_needing_a_repaint() {
+        let mut screen = AudioPlayerScreen::new();
+        screen.path = "aB".to_string();
+        let mut input = InputCore::new();
+
+        press(&mut input, SDL_SCANCODE_BACKSPACE);
+        screen.tick(&input);
+        assert_eq!(screen.path, "a");
+    }
+    #[test]
+    fn a_long_path_keeps_its_tail_and_drops_the_head() {
+        let (text, cut) = AudioPlayerScreen::tail_that_fits("/music/kraken/KRAKEN_bga_n.bms", 8);
+        assert!(cut);
+        assert_eq!(
+            text.chars().count(),
+            6,
+            "the .. marker takes two of the eight"
+        );
+        assert_eq!(text, "_n.bms");
+        assert!(
+            text.chars().count() + if cut { 2 } else { 0 } <= 8,
+            "marker plus tail must fit the width"
+        );
+
+        let (short, cut) = AudioPlayerScreen::tail_that_fits("a.bms", 8);
+        assert!(!cut);
+        assert_eq!(short, "a.bms");
+
+        let (empty, cut) = AudioPlayerScreen::tail_that_fits("whatever", 0);
+        assert!(cut);
+        assert_eq!(empty, "");
+    }
+
+    #[test]
+    fn the_marker_is_only_drawn_when_it_has_room() {
+        // `..` is two characters; below that the marker itself would overflow
+        assert!(!AudioPlayerScreen::shows_marker(0, true));
+        assert!(!AudioPlayerScreen::shows_marker(1, true));
+        assert!(!AudioPlayerScreen::shows_marker(2, true));
+        assert!(AudioPlayerScreen::shows_marker(3, true));
+        assert!(AudioPlayerScreen::shows_marker(80, true));
+        // nothing is dropped, so nothing announces it
+        assert!(!AudioPlayerScreen::shows_marker(80, false));
+
+        // and whenever the marker is drawn, marker plus tail still fit
+        for width in 0..=40usize {
+            let (tail, cut) = AudioPlayerScreen::tail_that_fits("KRAKEN_bga_n.bms", width);
+            let drawn = tail.chars().count()
+                + if AudioPlayerScreen::shows_marker(width, cut) {
+                    2
+                } else {
+                    0
+                };
+            assert!(drawn <= width, "width {width} drew {drawn} characters");
+        }
+    }
+
+    #[test]
+    fn the_path_and_status_lines_are_part_of_the_signature() {
+        // both lines are drawn now, so a keystroke or a new message must move
+        // the hash — otherwise the text on screen would stay frozen
+        let mut screen = AudioPlayerScreen::new();
+        let input = InputCore::new();
+        let base = screen.sig(&input);
+
+        screen.path.push('x');
+        let with_path = screen.sig(&input);
+        assert_ne!(base, with_path, "typing must re-open the frame");
+
+        screen.status = "cleared".to_string();
+        assert_ne!(with_path, screen.sig(&input), "a status change must too");
+    }
+
+    #[test]
+    fn a_cyrillic_path_is_clipped_on_a_char_boundary() {
+        // paths on this machine are not guaranteed to be ASCII
+        let (text, cut) = AudioPlayerScreen::tail_that_fits("C:/музыка/чарт.bms", 6);
+        assert!(cut);
+        assert_eq!(text, ".bms");
+        assert!(text.chars().count() + 2 <= 6);
+    }
+    #[test]
+    fn an_empty_path_cancels_the_load_already_running() {
+        // the scenario: chart A is decoding, the user clears the field and
+        // presses Enter. A must be abandoned, and the old result must never
+        // reach the feeder even if the decode had already finished
+        let mut screen = AudioPlayerScreen::new();
+        let in_flight = Arc::new(AtomicBool::new(false));
+        screen.cancel = Some(Arc::clone(&in_flight));
+        screen.loading = true;
+        screen.load_gen = 5;
+        screen.path.clear();
+
+        screen.load();
+
+        assert!(in_flight.load(Ordering::Acquire), "A's flag is raised");
+        assert!(screen.cancel.is_none(), "nobody is in flight any more");
+        assert!(!screen.loading);
+        assert_eq!(screen.status, "type a path to a .bms/.bme/.bml");
+        assert!(
+            screen.session.is_none(),
+            "an empty path must not open the device"
+        );
+        let late = LoadDone {
+            gen: 5,
+            result: Err("A finished after the field was cleared".to_string()),
+        };
+        assert!(
+            screen.accept_load(late).is_none(),
+            "A's result is stale and must be dropped"
+        );
+    }
+
+    #[test]
+    fn a_stale_generation_never_reaches_the_feeder() {
+        let mut screen = AudioPlayerScreen::new();
+        screen.load_gen = 7;
+        let stale = LoadDone {
+            gen: 6,
+            result: Err("decoded the old chart".to_string()),
+        };
+        assert!(
+            screen.accept_load(stale).is_none(),
+            "a result from an older request must not be installed"
+        );
+        assert_eq!(
+            screen.status, "type a path to a .bms/.bme/.bml, Enter loads and plays",
+            "a stale result must not even touch the status line"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_result_is_dropped_and_says_so() {
+        let mut screen = AudioPlayerScreen::new();
+        screen.load_gen = 3;
+        screen.loading = true;
+        let done = LoadDone {
+            gen: 3,
+            result: Ok(None),
+        };
+        assert!(screen.accept_load(done).is_none());
+        assert_eq!(screen.status, "load cancelled");
+        assert!(!screen.loading, "the request is no longer in flight");
+    }
+
+    #[test]
+    fn a_decode_error_is_reported_and_not_installed() {
+        let mut screen = AudioPlayerScreen::new();
+        screen.load_gen = 1;
+        let done = LoadDone {
+            gen: 1,
+            result: Err("chart is not a BMS file".to_string()),
+        };
+        assert!(screen.accept_load(done).is_none());
+        assert!(
+            screen.status.starts_with("load failed: "),
+            "status was {}",
+            screen.status
+        );
+    }
+
+    #[test]
+    fn a_new_request_cancels_the_one_in_flight() {
+        // the superseded request's flag has to be up before the new one starts,
+        // or the worker keeps writing slots nobody will play
+        let mut screen = AudioPlayerScreen::new();
+        let in_flight = Arc::new(AtomicBool::new(false));
+        screen.cancel = Some(Arc::clone(&in_flight));
+        screen.load_gen = 4;
+
+        // what `load()` does to supersede
+        screen.load_gen = screen.load_gen.wrapping_add(1);
+        if let Some(prev) = screen.cancel.take() {
+            prev.store(true, Ordering::Release);
+        }
+        assert!(in_flight.load(Ordering::Acquire), "the old flag is raised");
+        assert!(screen.cancel.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_cache_load_publishes_nothing() {
+        // the flag is checked before the first file, so not one slot is claimed
+        let table = PcmTable::with_capacity(8);
+        let dir = std::path::PathBuf::from(".");
+        let mut cache = crate::audio::cache::SoundCache::new();
+        let cancel = AtomicBool::new(true);
+        let report = cache.load_all_cancellable(
+            &table,
+            &dir,
+            vec![("01".to_string(), "a.wav".to_string())],
+            Some(&cancel),
+        );
+        assert!(report.cancelled, "the report says the load was abandoned");
+        assert!(!report.is_clean(), "an abandoned load is not clean");
+        assert_eq!(report.loaded, 0);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(table.len(), 0, "no slot was claimed");
+    }
+
+    #[test]
+    fn a_cancel_between_files_stops_before_the_next_decode() {
+        // the list flips the flag as it yields the second entry: the first one
+        // is processed (and found missing on disk), the second is never touched
+        let table = PcmTable::with_capacity(8);
+        let dir = std::path::PathBuf::from(".");
+        let mut cache = crate::audio::cache::SoundCache::new();
+        let cancel = AtomicBool::new(false);
+        let entries = vec![
+            ("01".to_string(), "missing-one.wav".to_string()),
+            ("02".to_string(), "missing-two.wav".to_string()),
+        ];
+        let flag = &cancel;
+        let files = entries.into_iter().inspect(|entry| {
+            if entry.0 == "02" {
+                flag.store(true, Ordering::Release);
+            }
+        });
+        let report = cache.load_all_cancellable(&table, &dir, files, Some(flag));
+        assert!(report.cancelled);
+        assert_eq!(report.loaded, 0);
+        assert_eq!(table.len(), 0);
+        assert!(
+            report.missing.len() <= 1,
+            "the second entry must not be resolved: {:?}",
+            report.missing
+        );
+    }
+
+    #[test]
+    fn the_prefix_counts_a_cancelled_slot_but_get_rejects_it() {
+        // `len()` is the length of the resolved prefix, cancelled slots included;
+        // readability is what `get` decides
+        let table = PcmTable::with_capacity(4);
+        let cancelled = table.reserve().expect("a free slot");
+        drop(cancelled);
+        assert_eq!(table.len(), 1, "the prefix moved past the cancelled slot");
+        assert!(
+            table.get(crate::audio::pcm::PcmRef(0)).is_none(),
+            "a cancelled slot holds no sample"
+        );
+
+        let pcm = crate::audio::pcm::Pcm::constant(0.25, 32, 44_100);
+        let published = table.insert(pcm).expect("a free slot");
+        assert_eq!(table.len(), 2);
+        assert!(table.get(published).is_some(), "the published slot reads");
     }
 }

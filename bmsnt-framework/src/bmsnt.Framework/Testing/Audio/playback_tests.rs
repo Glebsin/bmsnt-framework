@@ -477,6 +477,33 @@ mod playback {
     }
 
     #[test]
+    fn parking_at_the_end_leaves_the_tail_sounding() {
+        // the chart ran out, but the last note's sample has not: nothing may be
+        // silenced here, or every chart ends on a click mid-sample
+        let mut playback = playing(&[0, 48_000]);
+        let now = start(&mut playback, 0, 1_000);
+        let mut sink = FakeSink::default();
+        // the preroll holds the first event back until it enters the lookahead
+        let due_at = played_when_due(&playback, now, 0);
+        let at = Now::new(due_at, due_at + 1_000);
+        playback.pump(&mut sink, at);
+        assert!(!sink.sent.is_empty(), "the note was queued");
+
+        playback.park(96_000);
+        assert_eq!(playback.state(), State::Paused);
+        assert_eq!(
+            sink.silences, 0,
+            "parking must not order silence: the tail still plays"
+        );
+        assert_eq!(playback.chart_frame(at.played), 96_000);
+        assert!(playback.poll(at).is_none(), "no new events past the end");
+
+        // and a STOP still cuts it, because leaving the scene must be silent
+        assert!(playback.stop_now(&mut sink, at));
+        assert_eq!(sink.silences, 1);
+    }
+
+    #[test]
     fn seek_during_a_pending_transition_is_refused() {
         let mut playback = playing(&[0, 48_000]);
         let now = start(&mut playback, 0, 1_000);

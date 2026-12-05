@@ -56,6 +56,32 @@ pub struct Stats {
     pub voices_rejected_no_voice: AtomicU64,
     /// commands still queued after the last drain
     pub backlog: AtomicU64,
+    /// long keysounds sounding in the last block
+    pub long_active: AtomicU64,
+    /// starts held for a slot that frees later
+    pub voices_deferred: AtomicU64,
+    /// largest number of starts held at once
+    pub pending_peak: AtomicU64,
+    /// starts refused because the holding queue was full
+    pub pending_overflow: AtomicU64,
+    /// the last start refused for want of a voice: who, when, and the pool state
+    pub last_reject_sound_id: AtomicU64,
+    pub last_reject_event_id: AtomicU64,
+    pub last_reject_frame: AtomicU64,
+    pub last_reject_long: AtomicU64,
+    pub last_reject_active: AtomicU64,
+    pub last_reject_free: AtomicU64,
+    /// the last voice a held start displaced while it was still sounding
+    pub last_cut_sound_id: AtomicU64,
+    pub last_cut_event_id: AtomicU64,
+    pub last_cut_frame: AtomicU64,
+    /// blocks handed to `Mixer::mix`, and their size in frames
+    pub mix_blocks: AtomicU64,
+    /// smallest `free` handed to `Mixer::mix`; 0 means "no block measured yet",
+    /// the stream writes the first measured size directly
+    pub mix_block_min: AtomicU64,
+    pub mix_block_max: AtomicU64,
+    pub mix_block_frames: AtomicU64,
     /// commands taken out of the ring
     pub voices_applied: AtomicU64,
     pub voices_deduped: AtomicU64,
@@ -486,6 +512,60 @@ fn run_loop(
             .voices_late_starts
             .store(mix.late_starts, Ordering::Relaxed);
         stats.backlog.store(mix.backlog as u64, Ordering::Relaxed);
+        stats
+            .long_active
+            .store(mix.long_active as u64, Ordering::Relaxed);
+        stats.voices_deferred.store(mix.deferred, Ordering::Relaxed);
+        stats
+            .pending_peak
+            .store(mix.pending_peak as u64, Ordering::Relaxed);
+        stats
+            .pending_overflow
+            .store(mix.pending_overflow, Ordering::Relaxed);
+        // one increment per block: its old value tells whether this is the first
+        // measured block, which must be stored rather than compared against the
+        // `0` a default-initialised counter starts from
+        stats
+            .last_reject_sound_id
+            .store(mix.last_reject_sound_id, Ordering::Relaxed);
+        stats
+            .last_reject_event_id
+            .store(mix.last_reject_event_id, Ordering::Relaxed);
+        stats
+            .last_reject_frame
+            .store(mix.last_reject_frame, Ordering::Relaxed);
+        stats
+            .last_reject_long
+            .store(u64::from(mix.last_reject_long), Ordering::Relaxed);
+        stats
+            .last_reject_active
+            .store(mix.last_reject_active as u64, Ordering::Relaxed);
+        stats
+            .last_reject_free
+            .store(mix.last_reject_free as u64, Ordering::Relaxed);
+        stats
+            .last_cut_sound_id
+            .store(mix.last_cut_sound_id, Ordering::Relaxed);
+        stats
+            .last_cut_event_id
+            .store(mix.last_cut_event_id, Ordering::Relaxed);
+        stats
+            .last_cut_frame
+            .store(mix.last_cut_frame, Ordering::Relaxed);
+        let block_index = stats.mix_blocks.fetch_add(1, Ordering::Relaxed);
+        stats
+            .mix_block_frames
+            .fetch_add(free as u64, Ordering::Relaxed);
+        if block_index == 0 {
+            stats.mix_block_min.store(free as u64, Ordering::Relaxed);
+        } else {
+            stats
+                .mix_block_min
+                .fetch_min(free as u64, Ordering::Relaxed);
+        }
+        stats
+            .mix_block_max
+            .fetch_max(free as u64, Ordering::Relaxed);
         stats
             .mix_block_peak
             .store(mix.last_block_peak_in.to_bits() as u64, Ordering::Relaxed);

@@ -2,11 +2,13 @@
 //! Thin shell: the whole browser lives in the framework library
 //! (`bmsnt_framework::testing`).
 
-// no console: a visible console forces DWM composition instead of flip
-#![windows_subsystem = "windows"]
+// no console: a visible console forces DWM composition instead of flip.
+// The profiling build is the exception: hotpath prints its report on exit.
+#![cfg_attr(not(feature = "hotpath"), windows_subsystem = "windows")]
 
 use anyhow::Result;
 
+#[hotpath::main]
 fn main() -> Result<()> {
     bmsnt_framework::logging::init_log("bmsnt_test_browser.log");
 

@@ -77,6 +77,21 @@ pub fn list_rows(
 ) -> Vec<ListRow> {
     let mut rows = Vec::new();
     let mut seen: Vec<&'static str> = Vec::new();
+    list_rows_into(&mut rows, &mut seen, items, expanded);
+    rows
+}
+
+/// Same rows, written into caller-owned buffers: the frame path clears and
+/// refills them instead of allocating a new list per frame.
+#[hotpath::measure]
+pub fn list_rows_into(
+    rows: &mut Vec<ListRow>,
+    seen: &mut Vec<&'static str>,
+    items: &[(&'static str, &'static str)],
+    expanded: &[&'static str],
+) {
+    rows.clear();
+    seen.clear();
     let mut y = TOP_BAR_H + 10.0;
     for (i, &(_, folder)) in items.iter().enumerate() {
         if !seen.contains(&folder) {
@@ -98,5 +113,4 @@ pub fn list_rows(
         });
         y += ROW_H;
     }
-    rows
 }

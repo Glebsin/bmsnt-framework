@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -75,8 +76,27 @@ impl SoundCache {
         dir: &Path,
         files: impl IntoIterator<Item = (String, String)>,
     ) -> LoadReport {
+        self.load_all_cancellable(table, dir, files, None)
+    }
+
+    /// [`load_all`](Self::load_all) with a cancel flag, checked twice per file:
+    /// before the decode and again after it, before anything is published. A
+    /// cancelled request therefore never publishes a sample it finished
+    /// decoding after the flag went up, and stops on the next file otherwise.
+    pub fn load_all_cancellable(
+        &mut self,
+        table: &PcmTable,
+        dir: &Path,
+        files: impl IntoIterator<Item = (String, String)>,
+        cancel: Option<&AtomicBool>,
+    ) -> LoadReport {
         let mut report = LoadReport::default();
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
         for (key, name) in files {
+            if cancelled() {
+                report.cancelled = true;
+                break;
+            }
             if self.entries.contains_key(&key) {
                 continue;
             }
@@ -84,9 +104,23 @@ impl SoundCache {
                 report.missing.push(name);
                 continue;
             };
-            match self.load(table, &key, &path) {
-                Ok(_) => report.loaded += 1,
-                Err(e) => report.failed.push((name, format!("{e:#}"))),
+            let pcm = match decode::decode_file(&path) {
+                Ok(pcm) => pcm,
+                Err(e) => {
+                    report.failed.push((name, format!("{e:#}")));
+                    continue;
+                }
+            };
+            if cancelled() {
+                report.cancelled = true;
+                break;
+            }
+            match table.insert(Arc::clone(&pcm)) {
+                Some(slot) => {
+                    self.entries.insert(key, CachedSound { pcm, slot, path });
+                    report.loaded += 1;
+                }
+                None => report.failed.push((name, "PCM table is full".to_string())),
             }
         }
         report
@@ -102,10 +136,13 @@ pub struct LoadReport {
     pub missing: Vec<String>,
     /// files that exist but could not be decoded
     pub failed: Vec<(String, String)>,
+    /// the request was cancelled: the list stopped early and nothing was
+    /// published for the file that was in flight
+    pub cancelled: bool,
 }
 
 impl LoadReport {
     pub fn is_clean(&self) -> bool {
-        self.missing.is_empty() && self.failed.is_empty()
+        !self.cancelled && self.missing.is_empty() && self.failed.is_empty()
     }
 }

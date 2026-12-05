@@ -100,6 +100,7 @@ pub struct FeederBoot {
 impl Feeder {
     /// Start the audio device and the feeder on one thread. The device is
     /// created there, so its ring producer never leaves the thread it belongs to.
+    #[hotpath::measure]
     pub fn spawn() -> Result<FeederBoot> {
         let (tx, rx) = mpsc::channel();
         let (boot_tx, boot_rx) = mpsc::channel();
@@ -229,7 +230,9 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>, shared: Arc<Shared>) {
                             playback.stop_now(&mut engine, now);
                             ended = false;
                             playback.load(&song);
-                            length_frames = (song.chart.last_event_time() * rate as f64) as u64;
+                            // the last sample's tail counts: a backing track
+                            // that runs past the final note must not park early
+                            length_frames = (song.audio_end_time() * rate as f64) as u64;
                             shared.length.store(length_frames, Ordering::Relaxed);
                             playback.start(now);
                         }
@@ -294,10 +297,11 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>, shared: Arc<Shared>) {
             && chart_frame >= 0
             && chart_frame as u64 >= length_frames
         {
-            // `stop_now` parks the transport on the last frame (`Paused`); the
-            // STOP button's `stop` rewinds instead, and that must not happen
-            // just because the chart ran out
-            playback.stop_now(&mut engine, now);
+            // `park` holds the transport on the last frame (`Paused`) and leaves
+            // the mixer alone: the last notes' tails must ring out. `stop_now`
+            // would cut them, and the STOP button's `stop` rewinds — neither is
+            // what "the chart ran out" means.
+            playback.park(length_frames);
             ended = true;
         }
         let frame = playback
@@ -315,13 +319,34 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>, shared: Arc<Shared>) {
             if let Some(stats) = engine.stats() {
                 let snap = stats.snapshot();
                 crate::elog!(
-                    "TEMP health: chart {:.2} state {:?} voices {} carried {} no_room {} empty_wakeups {}",
+                    "live: t {:.2}s state {:?} | mixer applied {} started {} deferred {} stolen {} rejected {} (no_pcm {} no_voice {}) late {} err {}f backlog {} active {} long {} pending peak {} overflow {} | playback queued {} deferred {} late {} lost {} remaining {} carried {} | blocks {} free min {} max {} avg {:.1}",
                     playback.chart_seconds(snap.played),
                     state_code(playback.state()),
+                    stats.voices_applied.load(Ordering::Relaxed),
+                    stats.voices_started.load(Ordering::Relaxed),
+                    stats.voices_deferred.load(Ordering::Relaxed),
+                    stats.voices_stolen.load(Ordering::Relaxed),
+                    stats.voices_rejected.load(Ordering::Relaxed),
+                    stats.voices_rejected_no_pcm.load(Ordering::Relaxed),
+                    stats.voices_rejected_no_voice.load(Ordering::Relaxed),
+                    stats.voices_late_starts.load(Ordering::Relaxed),
+                    stats.max_start_error_frames.load(Ordering::Relaxed),
+                    stats.backlog.load(Ordering::Relaxed),
                     stats.active_voices.load(Ordering::Relaxed),
+                    stats.long_active.load(Ordering::Relaxed),
+                    stats.pending_peak.load(Ordering::Relaxed),
+                    stats.pending_overflow.load(Ordering::Relaxed),
+                    playback.stats().queued,
+                    playback.stats().deferred,
+                    playback.stats().late,
+                    playback.stats().lost,
+                    playback.stats().remaining,
                     playback.stats().carried,
-                    stats.no_room_wakeups.load(Ordering::Relaxed),
-                    stats.empty_queue_wakeups.load(Ordering::Relaxed)
+                    stats.mix_blocks.load(Ordering::Relaxed),
+                    stats.mix_block_min.load(Ordering::Relaxed),
+                    stats.mix_block_max.load(Ordering::Relaxed),
+                    stats.mix_block_frames.load(Ordering::Relaxed) as f64
+                        / stats.mix_blocks.load(Ordering::Relaxed).max(1) as f64
                 );
             }
         }

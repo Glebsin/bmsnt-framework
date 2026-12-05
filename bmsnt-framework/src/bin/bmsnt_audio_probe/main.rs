@@ -134,7 +134,7 @@ fn main() -> anyhow::Result<()> {
         );
         // the played timeline: ordinary hits plus long-note heads, which is what
         // the reference's note list carries too
-        let mut rows: Vec<(f64, String, u32, u64)> = song
+        let mut rows: Vec<(i64, &str, String, u32, u32, u64)> = song
             .chart
             .events
             .iter()
@@ -145,30 +145,103 @@ fn main() -> anyhow::Result<()> {
                     .get(&event.sound)
                     .cloned()
                     .unwrap_or_else(|| format!("id{}", event.sound));
-                (event.time, name, event.measure, u64::MAX)
+                // channel `01` is BGM; everything else is a playable lane
+                let kind = if event.channel == 1 { "bgm" } else { "note" };
+                (
+                    event.time_us,
+                    kind,
+                    name,
+                    event.sound,
+                    event.measure,
+                    u64::MAX,
+                )
             })
-            .chain(song.chart.held.iter().map(|span| {
-                let name = song
+            .chain(song.chart.held.iter().flat_map(|span| {
+                let head = song
                     .chart
                     .sounds
-                    .get(&span.sound)
+                    .get(&span.start_sound)
                     .cloned()
-                    .unwrap_or_else(|| format!("id{}", span.sound));
-                (span.start, name, 0, (span.end * 1_000_000.0).round() as u64)
+                    .unwrap_or_else(|| format!("id{}", span.start_sound));
+                let mut ends = vec![(
+                    (span.start * 1_000_000.0).round() as i64,
+                    "ln_head",
+                    head,
+                    span.start_sound,
+                    0u32,
+                    0u64,
+                )];
+                // a silent tail — same wav on both ends, or no wav named — has
+                // no start in the schedule either
+                if let Some(end_sound) = span.end_sound {
+                    let tail = song
+                        .chart
+                        .sounds
+                        .get(&end_sound)
+                        .cloned()
+                        .unwrap_or_else(|| format!("id{end_sound}"));
+                    ends.push((
+                        (span.end * 1_000_000.0).round() as i64,
+                        "ln_tail",
+                        tail,
+                        end_sound,
+                        0u32,
+                        0u64,
+                    ));
+                }
+                ends.into_iter()
             }))
             .collect();
-        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        for (time, name, measure, until) in rows {
+        rows.sort_by_key(|r| r.0);
+        for (time, kind, name, sound, measure, until) in rows {
             println!(
-                "{} {} {} {} {}",
-                (time * 1000.0).round() as u64,
+                "{} {} {} {} {} {} {} {}",
+                time / 1000,
+                time,
+                kind,
+                sound,
                 name,
                 measure,
-                (time * 1_000_000.0).round() as u64,
+                time,
                 until
             );
         }
         return Ok(());
+    }
+
+    // `BMSNT_LR2_COMPAT=<chart>` reproduces beatoraja's offline `BMSRenderer`
+    // byte for byte: millisecond note grid, every start summed (no play0 stop),
+    // channel 0 copied to every output channel, its integer resampler, one
+    // master multiply of 0.5 at the very end. This is the compatibility path
+    // the live mixer is measured against; it never runs in the engine.
+    // `BMSNT_DECODE_DUMP=<out.bin>` writes every decoded sample of a chart as
+    // interleaved s16 stereo plus an index, so the decoder can be compared with
+    // another player's without involving the mixer at all.
+    if std::env::var("BMSNT_DECODE_DUMP").is_ok() {
+        let chart = std::env::var("BMSNT_BMS")?;
+        return run_decode_dump(std::path::Path::new(&chart));
+    }
+
+    // `BMSNT_RECORD_WAV=<out.wav>` records the endpoint's output straight to a
+    // float32 WAV, with `BMSNT_RECORD_SECS` seconds and an optional
+    // `BMSNT_RECORD_ENDPOINT`. It never starts an engine of its own, so it can
+    // capture another player's output.
+    if let Ok(out) = std::env::var("BMSNT_RECORD_WAV") {
+        return run_record_wav(&out);
+    }
+
+    // `BMSNT_MIX_LR2=<chart>` is the same comparison through the production
+    // mixer: real `PcmTable`, real `Mixer`, real queue and `StartCmd`s, the
+    // mixer's own interpolation and master bus. `BMSNT_MIX_SEMANTICS=offline`
+    // gives every event its own `sound_id` (so a repeat layers instead of
+    // stopping the previous voice, like beatoraja's offline renderer);
+    // `live` keeps the real ids and therefore the play0 restart.
+    if let Ok(chart) = std::env::var("BMSNT_MIX_LR2") {
+        return run_mix_lr2(std::path::Path::new(&chart));
+    }
+
+    if let Ok(chart) = std::env::var("BMSNT_LR2_COMPAT") {
+        return run_lr2_compat(std::path::Path::new(&chart));
     }
 
     if let Ok(chart) = std::env::var("BMSNT_BMS") {
@@ -301,6 +374,461 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Record the default (or the named) endpoint's loopback to a float32 WAV.
+///
+/// Packets are placed by `pu64DevicePosition`, so a gap becomes silence in the
+/// right place instead of shifting everything after it; overlaps keep the first
+/// copy and are counted. The file is written after the capture stops, so the
+/// capture thread never touches the disk.
+fn run_record_wav(out: &str) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let seconds: f64 = std::env::var("BMSNT_RECORD_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10.0);
+    let endpoint = std::env::var("BMSNT_RECORD_ENDPOINT").ok();
+
+    let endpoint_id = match endpoint {
+        Some(id) => id,
+        None => {
+            let _ap = bmsnt_framework::audio::device::ComApartment::init()?;
+            let output = bmsnt_framework::audio::device::open_default()?;
+            output.info.endpoint_id.clone()
+        }
+    };
+
+    let buffer: measure::Capture = Arc::new(Mutex::new(measure::CaptureData::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread =
+        measure::spawn_capture(endpoint_id.clone(), Arc::clone(&buffer), Arc::clone(&stop));
+
+    let started = std::time::Instant::now();
+    while started.elapsed().as_secs_f64() < seconds {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    stop.store(true, Ordering::Release);
+    let _ = thread.join();
+
+    let data = buffer.lock().expect("capture buffer poisoned");
+    let (rate, channels, _is_float) = data.format.unwrap_or((48_000, 2, true));
+    let channels = channels.max(1);
+    let packets = data.packets.len();
+    let laid: Vec<(u64, Vec<f32>)> = data
+        .packets
+        .iter()
+        .map(|p| (p.device_position, p.samples.clone()))
+        .collect();
+    let (signal, first, frames, overlaps) = measure::assemble(&laid, channels);
+    let last = first + frames as u64;
+    let written = (frames * channels) as u64;
+    write_wav_f32(std::path::Path::new(out), rate, channels as u16, &signal)?;
+    let report = format!(
+        r#"{{"endpoint":"{}","sample_rate":{},"channels":{},"frames":{},"seconds":{:.3},"packets":{},"silent_packets":{},"gaps":{},"overlaps":{},"max_jump":{},"first_position":{},"last_position":{},"samples_written":{}}}"#,
+        endpoint_id,
+        rate,
+        channels,
+        frames,
+        frames as f64 / rate.max(1) as f64,
+        packets,
+        data.silent_packets,
+        data.gaps,
+        data.overlaps,
+        data.max_jump,
+        first,
+        last,
+        written
+    );
+    std::fs::write(format!("{out}.json"), &report)?;
+    println!(
+        "recorded {frames} frames ({:.3} s) at {rate} Hz, {channels} ch",
+        frames as f64 / rate.max(1) as f64
+    );
+    println!(
+        "  packets {packets}, gaps {}, overlaps {}, silent {}",
+        data.gaps, data.overlaps, data.silent_packets
+    );
+    println!("  wrote {out} and {out}.json");
+    Ok(())
+}
+
+/// IEEE float WAV (format tag 3), interleaved as given.
+fn write_wav_f32(
+    path: &std::path::Path,
+    sample_rate: u32,
+    channels: u16,
+    samples: &[f32],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let data_len = (samples.len() * 4) as u32;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    f.write_all(b"RIFF")?;
+    f.write_all(&(36 + data_len).to_le_bytes())?;
+    f.write_all(b"WAVEfmt ")?;
+    f.write_all(&16u32.to_le_bytes())?;
+    f.write_all(&3u16.to_le_bytes())?; // IEEE float
+    f.write_all(&channels.to_le_bytes())?;
+    f.write_all(&sample_rate.to_le_bytes())?;
+    f.write_all(&(sample_rate * channels as u32 * 4).to_le_bytes())?;
+    f.write_all(&(channels * 4).to_le_bytes())?;
+    f.write_all(&32u16.to_le_bytes())?;
+    f.write_all(b"data")?;
+    f.write_all(&data_len.to_le_bytes())?;
+    for s in samples {
+        f.write_all(&s.to_le_bytes())?;
+    }
+    f.flush()
+}
+
+/// Decode every sample of a chart and write it as one s16 stereo blob plus an
+/// index of `id name frames rate channels offset_bytes`.
+fn run_decode_dump(path: &std::path::Path) -> anyhow::Result<()> {
+    let table = PcmTable::with_capacity(bmsnt_framework::audio::PCM_TABLE_CAPACITY);
+    let song = BmsSong::load(path, &table)?;
+    let out = std::env::var("BMSNT_DECODE_DUMP")?;
+    let mut blob: Vec<u8> = Vec::new();
+    let mut index = String::new();
+    for (id, name) in song.chart.sound_files() {
+        let Some(entry) = song.cache.get(&id) else {
+            continue;
+        };
+        let pcm = &entry.pcm;
+        let channels = pcm.channels.max(1) as usize;
+        let frames = pcm.frames();
+        index.push_str(&format!(
+            "{id}\t{name}\t{frames}\t{}\t{channels}\t{}\n",
+            pcm.sample_rate,
+            blob.len()
+        ));
+        for frame in 0..frames {
+            let base = frame * channels;
+            let l = (pcm.samples[base] * 32768.0)
+                .round()
+                .clamp(-32768.0, 32767.0) as i16;
+            let r = if channels > 1 {
+                (pcm.samples[base + 1] * 32768.0)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16
+            } else {
+                l
+            };
+            blob.extend_from_slice(&l.to_le_bytes());
+            blob.extend_from_slice(&r.to_le_bytes());
+        }
+    }
+    std::fs::write(&out, &blob)?;
+    std::fs::write(format!("{out}.index"), &index)?;
+    println!(
+        "decode dump: {} bytes, {} samples",
+        blob.len(),
+        song.cache.len()
+    );
+    Ok(())
+}
+
+/// Render the chart through the production mixer and write the result, for the
+/// LR2 comparison. The mixer is never modified: this mode only decides which
+/// `StartCmd`s to push and at which frame.
+fn run_mix_lr2(path: &std::path::Path) -> anyhow::Result<()> {
+    use bmsnt_framework::audio::mixer::Mixer;
+    use bmsnt_framework::audio::queue::{channel, Class, Cmd, StartCmd};
+    use bmsnt_framework::bms::{frames_at_us, sound_key};
+
+    let table = PcmTable::with_capacity(bmsnt_framework::audio::PCM_TABLE_CAPACITY);
+    let song = BmsSong::load(path, &table)?;
+    let rate: u32 = std::env::var("BMSNT_BMS_RATE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(44_100);
+    // default length is where the audio actually stops: the last timeline entry
+    // and the audible tail of every sample, whichever is later
+    let audio_end = song.audio_end_time();
+    let seconds: f64 = std::env::var("BMSNT_BMS_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(audio_end);
+    let total = (seconds * rate as f64) as usize;
+    let offline = std::env::var("BMSNT_MIX_SEMANTICS").unwrap_or_default() != "live";
+    let base62 = song.chart.base62;
+
+    // (start frame, sound id, sound key) in the order the commands are pushed
+    let mut starts: Vec<(u64, u32, String)> = Vec::new();
+    let source = match std::env::var("BMSNT_LR2_TIMES") {
+        Ok(list) => {
+            for line in std::fs::read_to_string(&list)?.lines() {
+                let mut it = line.split_whitespace();
+                let (Some(ms), Some(_kind), Some(id)) = (it.next(), it.next(), it.next()) else {
+                    continue;
+                };
+                let (Ok(ms), Ok(id)) = (ms.parse::<i64>(), id.parse::<i64>()) else {
+                    continue;
+                };
+                if id < 0 {
+                    continue; // beatoraja stores a silent LN tail as -2
+                }
+                let sound = id as u32 + 1;
+                let at = ms.max(0) as u64 * rate as u64 / 1000;
+                starts.push((at, sound, sound_key(sound, base62)));
+            }
+            format!("LR2 TimeLine[] times from {list}")
+        }
+        Err(_) => {
+            for event in &song.chart.events {
+                starts.push((
+                    frames_at_us(event.time_us, rate as f64),
+                    event.sound,
+                    sound_key(event.sound, base62),
+                ));
+            }
+            for span in &song.chart.held {
+                let head_us = (span.start * 1_000_000.0).round() as i64;
+                starts.push((
+                    frames_at_us(head_us, rate as f64),
+                    span.start_sound,
+                    sound_key(span.start_sound, base62),
+                ));
+                if let Some(end) = span.end_sound {
+                    let end_us = (span.end * 1_000_000.0).round() as i64;
+                    starts.push((
+                        frames_at_us(end_us, rate as f64),
+                        end,
+                        sound_key(end, base62),
+                    ));
+                }
+            }
+            "our own schedule".to_string()
+        }
+    };
+
+    // The game thread pushes what is due; the audio thread drains and mixes.
+    // Feeding every start up front would allocate all 2566 voices at frame 0
+    // and make the pool steal, which no real session does.
+    starts.sort_by_key(|s| s.0);
+    let (mut producer, consumer) = channel();
+    let mut next = 0usize;
+    let mut pushed = 0usize;
+
+    let mut mixer = Mixer::new(rate, 2);
+    let mut out = vec![0.0f32; total * 2];
+    let mut peak_active = 0usize;
+    let mut block = 0usize;
+    const BLOCK: usize = 256;
+    while block < total {
+        let frames = BLOCK.min(total - block);
+        let block_end = (block + frames) as u64;
+        while next < starts.len() && starts[next].0 < block_end {
+            let (at, sound, key) = &starts[next];
+            if let Some(entry) = song.cache.get(key) {
+                let cmd = StartCmd {
+                    sound_id: if offline { next as u64 } else { *sound as u64 },
+                    event_id: next as u64,
+                    class: Class::Keysound,
+                    gain: 1.0,
+                    pcm: entry.slot,
+                    at_frame: Some(*at),
+                    from_frame: 0,
+                    until_frame: None,
+                };
+                if producer.try_push(Cmd::Start(cmd)).is_err() {
+                    anyhow::bail!("command ring full at start {next}");
+                }
+                pushed += 1;
+            }
+            next += 1;
+        }
+        let slice = &mut out[block * 2..(block + frames) * 2];
+        mixer.drain_commands(&consumer, &table, block as u64, frames);
+        mixer.mix(slice, block as u64, &table);
+        peak_active = peak_active.max(mixer.stats().active);
+        block += frames;
+    }
+    let stats = mixer.stats();
+    let out_path = path.with_extension(if offline {
+        "mixwav_offline.wav"
+    } else {
+        "mixwav_live.wav"
+    });
+    write_wav_i16(&out_path, rate, 2, &out)?;
+    println!("mix via production Mixer at {rate} Hz, {} starts", pushed);
+    println!(
+        "  length            {seconds:.3} s (capped: {}, audio end {audio_end:.3} s, last event {:.3} s, timeline end {:.3} s)",
+        std::env::var("BMSNT_BMS_SECS").is_ok(),
+        song.chart.last_event_time(),
+        song.chart.timeline_end_us as f64 / 1_000_000.0
+    );
+    println!("  schedule          {source}");
+    println!(
+        "  semantics         {}",
+        if offline {
+            "offline (unique ids)"
+        } else {
+            "live (play0 restart)"
+        }
+    );
+    println!(
+        "  voices            started {}, stolen {}, rejected {} (no pcm {}, no voice {}), peak active {}",
+        stats.started,
+        stats.stolen,
+        stats.rejected,
+        stats.rejected_no_pcm,
+        stats.rejected_no_voice,
+        peak_active
+    );
+    println!(
+        "  timing            late starts {}, max start error {} frames, backlog {}",
+        stats.late_starts, stats.max_start_error_frames, stats.backlog
+    );
+    println!(
+        "  held starts       deferred {}, peak {}, overflow {}",
+        stats.deferred, stats.pending_peak, stats.pending_overflow
+    );
+    println!("  wrote             {}", out_path.display());
+    Ok(())
+}
+
+/// Reproduce beatoraja's offline `BMSRenderer` with our decoded samples.
+///
+/// The reference semantics, taken line by line from
+/// `core/src/bms/player/beatoraja/audio/BMSRenderer.java` and `ShortPCM.java`:
+///
+/// * a note starts at `time_ms * device_rate / 1000` for its `getMilliTime()`;
+/// * every start is summed into one float buffer — the offline renderer never
+///   calls `play0`, so a repeated wav layers instead of restarting;
+/// * the source is converted to two channels by copying channel 0 into both;
+/// * a differing source rate is converted up front with the integer resampler
+///   from `ShortPCM.getSample` (integer position and remainder, integer divide,
+///   result truncated back to `short`);
+/// * after the whole buffer is summed each sample is multiplied by exactly 0.5,
+///   clamped to [-1, 1] and truncated by `(short)(sample * 32767.0f)`.
+///
+/// `BMSNT_LR2_TIMES=<dump>` swaps our own chart times for an `LR2 Dump`-style
+/// list (`<ms> <kind> <wav id>`), which separates "same engine, same grid" from
+/// "same engine, our own grid".
+fn run_lr2_compat(path: &std::path::Path) -> anyhow::Result<()> {
+    use bmsnt_framework::bms::sound_key;
+
+    let table = PcmTable::with_capacity(bmsnt_framework::audio::PCM_TABLE_CAPACITY);
+    let song = BmsSong::load(path, &table)?;
+    let rate: u32 = std::env::var("BMSNT_BMS_RATE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(44_100);
+    let seconds: f64 = std::env::var("BMSNT_BMS_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| song.chart.last_event_time() + 1.0);
+    let total = (seconds * rate as f64) as usize;
+    let base62 = song.chart.base62;
+
+    let mut starts: Vec<(i64, String)> = Vec::new();
+    if let Ok(list) = std::env::var("BMSNT_LR2_TIMES") {
+        for line in std::fs::read_to_string(&list)?.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(ms), Some(_kind), Some(id)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            let (Ok(ms), Ok(id)) = (ms.parse::<i64>(), id.parse::<i64>()) else {
+                continue;
+            };
+            if id < 0 {
+                continue; // beatoraja stores a silent tail as -2 and skips it
+            }
+            starts.push((ms, sound_key(id as u32 + 1, base62)));
+        }
+    } else {
+        for event in &song.chart.events {
+            starts.push((event.time_us / 1000, sound_key(event.sound, base62)));
+        }
+        for span in &song.chart.held {
+            starts.push((
+                (span.start * 1_000_000.0).round() as i64 / 1000,
+                sound_key(span.start_sound, base62),
+            ));
+            if let Some(end) = span.end_sound {
+                starts.push((
+                    (span.end * 1_000_000.0).round() as i64 / 1000,
+                    sound_key(end, base62),
+                ));
+            }
+        }
+    }
+    starts.sort();
+
+    let mut mix = vec![0.0f32; total * 2];
+    let mut summed = 0usize;
+    for (ms, key) in &starts {
+        let Some(entry) = song.cache.get(key) else {
+            continue;
+        };
+        let pcm = &entry.pcm;
+        let src_ch = pcm.channels.max(1) as usize;
+        let frames = pcm.frames();
+        // `PCM.load` converts channels only when they differ from the target:
+        // a stereo source keeps both channels, anything else collapses to
+        // channel 0 copied into every output channel
+        let mut stereo = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let base = frame * src_ch;
+            let l = pcm.samples[base] * 32768.0;
+            let l = l.round().clamp(-32768.0, 32767.0) as i16;
+            let r = if src_ch == 2 {
+                let v = pcm.samples[base + 1] * 32768.0;
+                v.round().clamp(-32768.0, 32767.0) as i16
+            } else {
+                l
+            };
+            stereo.push(l);
+            stereo.push(r);
+        }
+        let samples = lr2_resample(&stereo, 2, pcm.sample_rate, rate);
+        let at = (*ms).max(0) as u64 * rate as u64 / 1000;
+        let at = at as usize * 2;
+        for (i, s) in samples.iter().enumerate() {
+            match mix.get_mut(at + i) {
+                Some(slot) => *slot += *s as f32 / 32768.0,
+                None => break,
+            }
+        }
+        summed += 1;
+    }
+
+    for s in mix.iter_mut() {
+        *s = (*s * 0.5).clamp(-1.0, 1.0);
+    }
+    let out_path = path.with_extension("lr2compat.wav");
+    write_wav_i16(&out_path, rate, 2, &mix)?;
+    println!("lr2 compat: {summed} starts, {total} frames, rate {rate}");
+    println!("  wrote {}", out_path.display());
+    Ok(())
+}
+
+/// `ShortPCM.getSample`: integer position and remainder, integer interpolation,
+/// truncated back to `short`.
+fn lr2_resample(src: &[i16], ch: usize, src_rate: u32, dst_rate: u32) -> Vec<i16> {
+    if src_rate == dst_rate || src_rate == 0 {
+        return src.to_vec();
+    }
+    let frames = src.len() / ch;
+    let out_frames = (frames as u64 * dst_rate as u64 / src_rate as u64) as usize;
+    let mut out = vec![0i16; out_frames * ch];
+    for i in 0..out_frames {
+        let position = (i as u64 * src_rate as u64) / dst_rate as u64;
+        let rem = (i as u64 * src_rate as u64) % dst_rate as u64;
+        for j in 0..ch {
+            let index = position as usize * ch + j;
+            out[i * ch + j] = if rem != 0 && index + ch < src.len() {
+                let a = src[index] as i64;
+                let b = src[index + ch] as i64;
+                ((a * (dst_rate as i64 - rem as i64) + b * rem as i64) / dst_rate as i64) as i16
+            } else {
+                src[index]
+            };
+        }
+    }
+    out
+}
+
 /// Offline check of the whole media path: parse a chart, decode every `#WAV`
 /// through symphonia into one PCM table, then render the first seconds of
 /// keysounds with the real mixer and write the result as a WAV.
@@ -318,6 +846,22 @@ fn run_bms_probe(path: &std::path::Path) -> anyhow::Result<()> {
     println!("  keysounds         {}", song.chart.events.len());
     println!("  inline bpm change {}", song.chart.bpm_changes);
     println!("  last event        {:.2} s", song.chart.last_event_time());
+    println!("  audio end         {:.2} s", song.audio_end_time());
+    if std::env::var("BMSNT_BMS_SAMPLES").is_ok() {
+        for (id, name) in song.chart.sound_files() {
+            if let Some(entry) = song.cache.get(&id) {
+                let pcm = &entry.pcm;
+                println!(
+                    "  sample {} {} frames {} rate {} ch {}",
+                    id,
+                    name,
+                    pcm.frames(),
+                    pcm.sample_rate,
+                    pcm.channels
+                );
+            }
+        }
+    }
     println!(
         "  samples           {} decoded, {} slots, {:.1} ms",
         song.cache.len(),
@@ -913,6 +1457,59 @@ fn run_bms_playback(path: &std::path::Path) -> anyhow::Result<()> {
     if let Some(thread) = capture_thread.take() {
         let _ = thread.join();
     }
+
+    println!(
+        "  live playback     events {} queued {} lost {} remaining {} deferred {} carried {}",
+        playback.event_count(),
+        playback.stats().queued,
+        playback.stats().lost,
+        playback.stats().remaining,
+        playback.stats().deferred,
+        playback.stats().carried
+    );
+    println!(
+        "  live mixer        applied {} started {} deferred {} stolen {} rejected {} (no_pcm {} no_voice {}) late {} err {} backlog {} active {} long {} pending peak {} overflow {}",
+        stats.voices_applied.load(Ordering::Relaxed),
+        stats.voices_started.load(Ordering::Relaxed),
+        stats.voices_deferred.load(Ordering::Relaxed),
+        stats.voices_stolen.load(Ordering::Relaxed),
+        stats.voices_rejected.load(Ordering::Relaxed),
+        stats.voices_rejected_no_pcm.load(Ordering::Relaxed),
+        stats.voices_rejected_no_voice.load(Ordering::Relaxed),
+        stats.voices_late_starts.load(Ordering::Relaxed),
+        stats.max_start_error_frames.load(Ordering::Relaxed),
+        stats.backlog.load(Ordering::Relaxed),
+        stats.active_voices.load(Ordering::Relaxed),
+        stats.long_active.load(Ordering::Relaxed),
+        stats.pending_peak.load(Ordering::Relaxed),
+        stats.pending_overflow.load(Ordering::Relaxed)
+    );
+    println!(
+        "  last reject       id {} event {} frame {} long {} pool active {} free {}",
+        stats.last_reject_sound_id.load(Ordering::Relaxed),
+        stats.last_reject_event_id.load(Ordering::Relaxed),
+        stats.last_reject_frame.load(Ordering::Relaxed),
+        stats.last_reject_long.load(Ordering::Relaxed),
+        stats.last_reject_active.load(Ordering::Relaxed),
+        stats.last_reject_free.load(Ordering::Relaxed)
+    );
+    println!(
+        "  last cut          id {} event {} at frame {}",
+        stats.last_cut_sound_id.load(Ordering::Relaxed),
+        stats.last_cut_event_id.load(Ordering::Relaxed),
+        stats.last_cut_frame.load(Ordering::Relaxed)
+    );
+    println!(
+        "  live blocks       {} blocks, free min {} max {} avg {:.1} frames, device {} Hz / buffer {} / period {}",
+        stats.mix_blocks.load(Ordering::Relaxed),
+        stats.mix_block_min.load(Ordering::Relaxed),
+        stats.mix_block_max.load(Ordering::Relaxed),
+        stats.mix_block_frames.load(Ordering::Relaxed) as f64
+            / stats.mix_blocks.load(Ordering::Relaxed).max(1) as f64,
+        info.sample_rate,
+        info.buffer_frames,
+        info.period_frames
+    );
 
     engine.stop_all();
     std::thread::sleep(Duration::from_millis(120));
