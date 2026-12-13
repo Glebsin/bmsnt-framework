@@ -7,9 +7,17 @@
 //! There is no lock anywhere on the consumer path — not even `try_lock`, and no
 //! spin loop on the producer either: `try_push` returns the command back when
 //! the ring is full, so the game thread can retry on its next frame instead of
-//! stalling. Start commands that cannot be queued are reported to the caller;
-//! `Stop`/`StopAll` never travel through this ring — they have their own small
-//! ring ([`control_channel`]) so a stop cannot be lost to a full command queue.
+//! stalling. Start commands that cannot be queued are reported to the caller.
+//!
+//! Two kinds of stop exist and they are not interchangeable:
+//!
+//! * `Cmd::Stop { sound_id }` and `Cmd::StopAll` travel **through this ring**
+//!   (see [`Producer::push_silence`]) because their whole point is to be ordered
+//!   against the starts around them: what was queued before a silent barrier must
+//!   not sound, what comes after it may. Keeping that order is the reason they
+//!   are here and not on the side channel.
+//! * the player's immediate, unordered stop lives on its own small ring
+//!   ([`control_channel`]) so a panic-stop can never be lost to a full queue.
 //!
 //! # Single producer, enforced by the type system
 //!
@@ -50,7 +58,15 @@ use super::pcm::{Pcm, PcmRef, PcmTable};
 /// ~68 audio blocks of commands at a 120-event burst
 pub const RING_CAPACITY: usize = 8192;
 
-/// Voice class: decides the pool budget and what may be stolen.
+/// Voice class: decides who may be evicted for whom (see `Mixer::pick_victim`).
+///
+/// Only two rules fire in production today, because it starts no `Critical` or
+/// `Ui` voice: `Keysound` may cut `Bgm`, and a long `Keysound` may cut a short
+/// one. The two upper classes exist for callers that need them — `Ui` for
+/// interface feedback, `Critical` for system signals such as a start-up or
+/// shutdown chime — and their priority is the promise those callers get:
+/// `Critical` outranks the notes, so its start may cut a sounding note, and `Ui`
+/// outranks `Bgm`, so it may cut music but never a note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Critical,
@@ -69,16 +85,15 @@ impl Class {
         }
     }
 
-    pub fn budget(self) -> usize {
+    /// Eviction priority: higher outranks lower. `Class` has no `Ord`, so the
+    /// order lives here and nowhere else: Critical > Keysound > Ui > Bgm. A
+    /// victim is never taken from a strictly higher class than the newcomer's.
+    pub fn priority(self) -> u8 {
         match self {
-            Class::Critical => 8,
-            Class::Ui => 8,
-            // channel `01` carries the whole backing track: the charts measured
-            // here average ~38 BGM events per second with 1.2 s samples, so a
-            // small budget cut the music apart
-            Class::Bgm => 96,
-            // 144 total, of which 24 are reserved for long keysounds
-            Class::Keysound => 144,
+            Class::Critical => 3,
+            Class::Keysound => 2,
+            Class::Ui => 1,
+            Class::Bgm => 0,
         }
     }
 }
@@ -99,6 +114,10 @@ pub struct StartCmd {
     /// source frame to begin at inside the sample, for a voice that carries a
     /// seek across: `0` plays the sample from its head
     pub from_frame: u64,
+    /// stable index of the chart event that produced this start, for the
+    /// deterministic order of events that share a frame. `u64::MAX` for a voice
+    /// carried across a seek, whose event no longer exists.
+    pub source_order: u64,
     /// device frame the voice must be cut at, for a long note whose sample is
     /// longer than the note itself — `None` plays the sample to its end
     pub until_frame: Option<u64>,
@@ -110,6 +129,11 @@ pub enum Cmd {
     Stop { sound_id: u64 },
     StopAll,
 }
+
+/// `source_order` of a command that does not come from a chart event (a direct
+/// `Audio::play`, or a voice carried across a seek): it sorts after every real
+/// event of the same frame.
+pub const SOURCE_ORDER_NONE: u64 = u64::MAX;
 
 /// One fixed SPSC ring.
 struct Ring<T> {
@@ -155,6 +179,16 @@ impl<T: Send> Ring<T> {
         }
         self.head.store(head + 1, Ordering::Release);
         Ok(())
+    }
+
+    /// Look at the head command without taking it. Safe for the single
+    /// consumer: nothing can move while it holds the reference.
+    fn peek(&self) -> Option<&T> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        if tail == self.head.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(unsafe { &*(self.slots[tail % self.capacity()].get() as *const T) })
     }
 
     fn pop(&self) -> Option<T> {
@@ -298,6 +332,18 @@ impl Consumer {
         taken
     }
 
+    /// Is the next command a start? Narrow on purpose: a `&Cmd` outliving the
+    /// next `pop` would point at a slot the producer may already have reused.
+    pub fn peek_is_start(&self) -> bool {
+        matches!(self.ring.peek(), Some(Cmd::Start(_)))
+    }
+
+    /// Take the head command. One per [`Self::peek`], for callers that decide
+    /// whether to take it at all.
+    pub fn pop(&self) -> Option<Cmd> {
+        self.ring.pop()
+    }
+
     /// Pending commands, for diagnostics.
     pub fn pending(&self) -> usize {
         self.ring.len()
@@ -437,6 +483,8 @@ mod tests {
             at_frame: None,
             from_frame: 0,
             until_frame: None,
+
+            source_order: 0,
         })
     }
 
@@ -579,6 +627,8 @@ mod tests {
                 at_frame: None,
                 from_frame: 0,
                 until_frame: None,
+
+                source_order: 0,
             },
         );
         assert_eq!(err, Err(PlayError::QueueFull));
@@ -603,6 +653,8 @@ mod tests {
                     at_frame: None,
                     from_frame: 0,
                     until_frame: None,
+
+                    source_order: 0,
                 },
             )
             .expect("room in the ring");

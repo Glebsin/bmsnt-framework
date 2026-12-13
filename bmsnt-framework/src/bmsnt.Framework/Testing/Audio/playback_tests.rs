@@ -82,6 +82,91 @@ mod playback {
         Some(frame)
     }
 
+    /// A refused push leaves the cursor alone, so the retry sends the very same
+    /// event and therefore the very same order key.
+    #[test]
+    fn a_refused_push_keeps_the_order_key_for_the_retry() {
+        let mut playback = playing(&[0, 22_500, 40_000]);
+        let now = start(&mut playback, 50_000, 1_000);
+        let preroll = playback.preroll_frames(now);
+        let at = Now::new(now.played + preroll, now.head + preroll);
+
+        let mut refused = FakeSink {
+            fail_sends: 1,
+            ..Default::default()
+        };
+        playback.pump(&mut refused, at);
+        assert!(refused.dues.is_empty(), "the first push was refused");
+
+        let mut retry = FakeSink::default();
+        playback.pump(&mut retry, at);
+        assert_eq!(retry.dues.len(), 1, "the retry went through");
+        assert_eq!(
+            crate::audio::playback::source_order_of(retry.dues[0].event_index()),
+            0,
+            "the order key is the event index, not the attempt count"
+        );
+    }
+
+    /// A voice carried across a seek has no chart event behind it, so it sorts
+    /// after every real event.
+    #[test]
+    fn a_carried_voice_sorts_after_the_chart_events() {
+        use crate::audio::queue::SOURCE_ORDER_NONE;
+        assert_eq!(
+            crate::audio::playback::source_order_of(usize::MAX),
+            SOURCE_ORDER_NONE
+        );
+        assert_eq!(crate::audio::playback::source_order_of(0), 0);
+        assert_eq!(crate::audio::playback::source_order_of(5_744), 5_744);
+    }
+
+    /// A cold start whose first tick arrives after the pre-roll has played out
+    /// must not start the opening events late: the transport re-anchors chart
+    /// time 0 on the current clock instead.
+    #[test]
+    fn a_late_first_pump_puts_chart_time_zero_back_on_the_head() {
+        let mut playback = playing(&[0, 22_500]);
+        let now = start(&mut playback, 50_000, 1_000);
+        let preroll = playback.preroll_frames(now);
+        // the first tick is half a second late: the pre-roll is already audible
+        let late_played = now.played + preroll + RATE as u64 / 2;
+        let late = Now::new(late_played, late_played + 1_000);
+
+        let mut sink = FakeSink::default();
+        playback.pump(&mut sink, late);
+
+        assert_eq!(sink.dues.len(), 1, "the opening event is queued");
+        let due = sink.dues[0];
+        assert!(
+            !due.late,
+            "the first pump re-anchors instead of starting late"
+        );
+        assert!(due.at_frame >= late.head, "never written behind the head");
+        // the same start without the re-anchor is what used to happen: the event
+        // was queued with `late == true` and played a lead-in behind its frame
+        assert!(
+            due.at_frame - late.head <= playback.preroll_frames(late),
+            "queued inside the first writable window"
+        );
+    }
+
+    /// A pump that arrives in time is left exactly as it was.
+    #[test]
+    fn an_on_time_first_pump_keeps_the_preroll_anchor() {
+        let mut playback = playing(&[0]);
+        let now = start(&mut playback, 50_000, 1_000);
+        let before = playback.chart_frame(now.head);
+        let mut sink = FakeSink::default();
+        playback.pump(&mut sink, now);
+        assert_eq!(
+            playback.chart_frame(now.head),
+            before,
+            "an on-time start keeps its pre-roll anchor"
+        );
+        assert!(sink.dues.is_empty(), "nothing is due during the pre-roll");
+    }
+
     #[test]
     fn chart_time_zero_sits_in_the_future_so_the_first_event_is_queued_in_time() {
         let mut playback = playing(&[0]);

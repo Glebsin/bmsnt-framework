@@ -41,6 +41,9 @@ impl Sink for OfflineSink<'_> {
             at_frame: Some(due.at_frame),
             from_frame: due.from_frame,
             until_frame: due.until_frame,
+            // the offline sink sits where `Engine` sits: the order key is the
+            // event index the transport handed over
+            source_order: bmsnt_framework::audio::playback::source_order_of(due.event_index()),
         })
     }
 

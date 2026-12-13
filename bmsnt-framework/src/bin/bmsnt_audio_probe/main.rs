@@ -420,7 +420,7 @@ fn run_record_wav(out: &str) -> anyhow::Result<()> {
         .iter()
         .map(|p| (p.device_position, p.samples.clone()))
         .collect();
-    let (signal, first, frames, overlaps) = measure::assemble(&laid, channels);
+    let (signal, first, frames, _overlaps) = measure::assemble(&laid, channels);
     let last = first + frames as u64;
     let written = (frames * channels) as u64;
     write_wav_f32(std::path::Path::new(out), rate, channels as u16, &signal)?;
@@ -608,6 +608,9 @@ fn run_mix_lr2(path: &std::path::Path) -> anyhow::Result<()> {
     let (mut producer, consumer) = channel();
     let mut next = 0usize;
     let mut pushed = 0usize;
+    // starts that share a frame: they are the ones the order key has to separate
+    let mut same_frame = 0usize;
+    let mut last_at = u64::MAX;
 
     let mut mixer = Mixer::new(rate, 2);
     let mut out = vec![0.0f32; total * 2];
@@ -619,6 +622,10 @@ fn run_mix_lr2(path: &std::path::Path) -> anyhow::Result<()> {
         let block_end = (block + frames) as u64;
         while next < starts.len() && starts[next].0 < block_end {
             let (at, sound, key) = &starts[next];
+            if *at == last_at {
+                same_frame += 1;
+            }
+            last_at = *at;
             if let Some(entry) = song.cache.get(key) {
                 let cmd = StartCmd {
                     sound_id: if offline { next as u64 } else { *sound as u64 },
@@ -629,6 +636,9 @@ fn run_mix_lr2(path: &std::path::Path) -> anyhow::Result<()> {
                     at_frame: Some(*at),
                     from_frame: 0,
                     until_frame: None,
+                    // the position in the sorted schedule is this start's stable
+                    // order, so a diagnostic path sorts exactly like the chart
+                    source_order: next as u64,
                 };
                 if producer.try_push(Cmd::Start(cmd)).is_err() {
                     anyhow::bail!("command ring full at start {next}");
@@ -650,7 +660,10 @@ fn run_mix_lr2(path: &std::path::Path) -> anyhow::Result<()> {
         "mixwav_live.wav"
     });
     write_wav_i16(&out_path, rate, 2, &out)?;
-    println!("mix via production Mixer at {rate} Hz, {} starts", pushed);
+    println!(
+        "mix via production Mixer at {rate} Hz, {} starts ({same_frame} share a frame, each keeps its own source_order)",
+        pushed
+    );
     println!(
         "  length            {seconds:.3} s (capped: {}, audio end {audio_end:.3} s, last event {:.3} s, timeline end {:.3} s)",
         std::env::var("BMSNT_BMS_SECS").is_ok(),
@@ -1559,6 +1572,7 @@ fn calibrate(
                 Some(frame),
                 0,
                 None,
+                bmsnt_framework::audio::queue::SOURCE_ORDER_NONE,
             )
             .is_ok()
         {
@@ -1679,6 +1693,7 @@ fn run_loopback_tone(endpoint_id: &str) -> anyhow::Result<()> {
         Some(head + rate as u64 / 10),
         0,
         None,
+        bmsnt_framework::audio::queue::SOURCE_ORDER_NONE,
     );
     println!("tone queued: {queued:?}");
     println!("tone: {tone_seconds} s at 1 kHz, amplitude {amp}, capture opened at {opened:?}");
@@ -1745,6 +1760,7 @@ fn run_loopback_tone(endpoint_id: &str) -> anyhow::Result<()> {
                 Some(head + rate as u64 / 50),
                 0,
                 None,
+                bmsnt_framework::audio::queue::SOURCE_ORDER_NONE,
             );
         }
         let mut mix_peak = 0.0f32;
@@ -1841,7 +1857,17 @@ fn run_voice_matrix(endpoint_id: &str) -> anyhow::Result<()> {
                 let mut queued = 0;
                 for index in 0..count {
                     if engine
-                        .play_ref(index, 0, class, 1.0, slot, Some(frame), 0, None)
+                        .play_ref(
+                            index,
+                            0,
+                            class,
+                            1.0,
+                            slot,
+                            Some(frame),
+                            0,
+                            None,
+                            bmsnt_framework::audio::queue::SOURCE_ORDER_NONE,
+                        )
                         .is_ok()
                     {
                         queued += 1;
@@ -1906,6 +1932,7 @@ fn run_voice_matrix(endpoint_id: &str) -> anyhow::Result<()> {
                 Some(head + rate as u64 / 50),
                 0,
                 None,
+                bmsnt_framework::audio::queue::SOURCE_ORDER_NONE,
             );
         }
         let mut mix_peak = 0.0f32;

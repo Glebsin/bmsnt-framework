@@ -145,6 +145,8 @@ impl Engine {
             at_frame,
             from_frame,
             until_frame,
+            // a direct call has no chart event behind it
+            source_order: queue::SOURCE_ORDER_NONE,
         };
         match self.producer.push_start(&self.output.value, pcm, cmd) {
             Ok(_) => Ok(()),
@@ -171,6 +173,7 @@ impl Engine {
         at_frame: Option<u64>,
         from_frame: u64,
         until_frame: Option<u64>,
+        source_order: u64,
     ) -> Result<(), PlayError> {
         let cmd = queue::StartCmd {
             sound_id,
@@ -181,6 +184,7 @@ impl Engine {
             at_frame,
             from_frame,
             until_frame,
+            source_order,
         };
         self.producer.push_start_ref(cmd)
     }

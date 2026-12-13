@@ -37,7 +37,7 @@
 //! supports.
 
 use super::pcm::PcmRef;
-use super::queue::{Class, Cmd, PlayError};
+use super::queue::{Class, Cmd, PlayError, SOURCE_ORDER_NONE};
 use crate::bms::BmsSong;
 
 /// How far ahead of the write head events are queued. 100 ms is ~10 audio
@@ -98,6 +98,17 @@ pub enum State {
     },
 }
 
+/// The mixer's stable sort key for a start: the chart event's own index, or
+/// [`SOURCE_ORDER_NONE`] for a voice carried across a seek, which has no event
+/// left to point at.
+pub fn source_order_of(index: usize) -> u64 {
+    if index == usize::MAX {
+        SOURCE_ORDER_NONE
+    } else {
+        index as u64
+    }
+}
+
 /// One event that is due to be queued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Due {
@@ -112,8 +123,17 @@ pub struct Due {
     pub from_frame: u64,
     /// device frame the voice must be cut at, for a long note's tail
     pub until_frame: Option<u64>,
-    /// index of the event, for [`Playback::commit`]
+    /// index of the event, for [`Playback::commit`]; `usize::MAX` for a voice
+    /// carried across a seek
     index: usize,
+}
+
+impl Due {
+    /// The event index this start was built from, for tests and for the mixer's
+    /// stable order key. [`usize::MAX`] means "no event".
+    pub fn event_index(&self) -> usize {
+        self.index
+    }
 }
 
 /// Where queued commands go. `Engine` in production; a test double can refuse a
@@ -134,6 +154,7 @@ pub trait Sink {
 
 impl Sink for super::Engine {
     fn send(&mut self, due: Due) -> Result<(), PlayError> {
+        let source_order = source_order_of(due.index);
         self.play_ref(
             due.sound_id,
             0,
@@ -143,6 +164,7 @@ impl Sink for super::Engine {
             Some(due.at_frame),
             due.from_frame,
             due.until_frame,
+            source_order,
         )
     }
 
@@ -707,6 +729,17 @@ impl Playback {
     /// so the next tick retries the same event.
     #[hotpath::measure]
     pub fn pump(&mut self, sink: &mut impl Sink, now: Now) {
+        // A cold start can be pumped late: the audio thread plays the pre-roll out
+        // before the first tick arrives, and then chart time 0 already sits behind
+        // the write head, so the opening events land a lead-in late. While not a
+        // single command has been queued, re-anchor chart time 0 on the current
+        // clock — only forward, so nothing already placed moves.
+        if self.state == State::Playing && self.next == 0 && self.stats.queued == 0 {
+            let desired = now.played as i64 + self.continue_lead_frames(now) as i64;
+            if desired > self.chart_origin {
+                self.chart_origin = desired;
+            }
+        }
         if let Some(target) = self.carry.take() {
             self.carry_across(sink, now, target);
         }

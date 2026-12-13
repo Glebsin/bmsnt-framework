@@ -22,9 +22,6 @@ use super::pcm::Pcm;
 /// names a file without one.
 pub const SAMPLE_EXTENSIONS: [&str; 4] = ["wav", "ogg", "flac", "mp3"];
 
-/// Decode a whole file to interleaved stereo `f32` at the file's own rate.
-#[hotpath::measure]
-
 /// What the Ogg structure of a file says about its Vorbis streams.
 pub(crate) struct OggStreams {
     /// BOS pages whose first packet is a Vorbis identification header
@@ -259,6 +256,7 @@ fn decode_ogg_with_stb(path: &Path) -> Result<std::sync::Arc<Pcm>> {
     }))
 }
 
+#[hotpath::measure]
 pub fn decode_file(path: &Path) -> Result<std::sync::Arc<Pcm>> {
     // Ogg Vorbis goes through `rustb-vorbis`, the Rust port of stb_vorbis: that
     // is the decoder beatoraja's *live* path uses (libGDX 1.13.1 `Ogg$Sound` ->

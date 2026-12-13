@@ -766,6 +766,9 @@ impl BmsSong {
     pub fn schedule_at(&self, sample_rate: u32) -> Vec<Scheduled> {
         let rate = sample_rate as f64;
         let mut out = Vec::with_capacity(self.chart.events.len());
+        // the schedule is built once, in chart order, so the position in `out` is
+        // the stable order the mixer will sort by
+        let mut source_order = 0u64;
         for event in &self.chart.events {
             let Some(sound) = self.cache.get(&sound_key(event.sound, self.chart.base62)) else {
                 continue;
@@ -786,8 +789,10 @@ impl BmsSong {
                     at_frame: None,
                     from_frame: 0,
                     until_frame: None,
+                    source_order,
                 }),
             });
+            source_order += 1;
         }
         // held notes: two starts, one per end, each with the wav that end names.
         // play0 restarts a wav from the top when it is fired again, which is what
@@ -819,8 +824,10 @@ impl BmsSong {
                         at_frame: None,
                         from_frame: 0,
                         until_frame: None,
+                        source_order,
                     }),
                 });
+                source_order += 1;
             }
         }
         out.sort_by_key(|s| s.at_frame);
