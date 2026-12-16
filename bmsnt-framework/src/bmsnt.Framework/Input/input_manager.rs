@@ -106,6 +106,13 @@ impl InputCore {
             t if t == SDL_EventType::QUIT.0 => {
                 ev.quit = true;
             }
+            // window focus: the exclusive fullscreen mode follows it
+            t if t == SDL_EventType::WINDOW_FOCUS_LOST.0 => {
+                ev.focus_lost = true;
+            }
+            t if t == SDL_EventType::WINDOW_FOCUS_GAINED.0 => {
+                ev.focus_gained = true;
+            }
             // keyboard: event-driven, repeats ignored
             t if t == SDL_EventType::KEY_DOWN.0 => {
                 let k = &event.key;

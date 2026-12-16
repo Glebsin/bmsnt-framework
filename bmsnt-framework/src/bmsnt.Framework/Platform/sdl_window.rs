@@ -18,20 +18,31 @@ impl Window {
     pub unsafe fn new(title: &str, w: c_int, h: c_int) -> Result<Self> {
         // SDL_INIT_GAMEPAD needs the sdl-joystick feature of sdl3-sys
         // (SDL is built with no-default-subsystems, see Cargo.toml)
+        crate::elog!("window: SDL_Init");
         if !SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD) {
             return Err(sdl_err("SDL_Init"));
         }
         let title = CString::new(title)?;
+        // `BMSNT_HEADLESS=1` keeps the window hidden and never touches the
+        // display mode: the frame contract can then be measured without
+        // exclusive fullscreen, and a run can no longer fail because a
+        // previous instance has not released the display yet
+        let headless = std::env::var_os("BMSNT_HEADLESS").is_some();
         // exclusive fullscreen is the only mode: a desktop-sized window keeps
         // Windows in DWM composition and costs half the frame rate
-        let handle = SDL_CreateWindow(
-            title.as_ptr(),
-            w,
-            h,
-            SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIDDEN,
-        );
+        let flags = if headless {
+            SDL_WINDOW_HIDDEN
+        } else {
+            SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIDDEN
+        };
+        let handle = SDL_CreateWindow(title.as_ptr(), w, h, flags);
         if handle.is_null() {
             return Err(sdl_err("SDL_CreateWindow"));
+        }
+        crate::elog!("window: created");
+        if headless {
+            crate::elog!("window: headless (hidden, display mode untouched)");
+            return Ok(Self { handle });
         }
         let display = SDL_GetPrimaryDisplay();
         let mode = SDL_GetDesktopDisplayMode(display);

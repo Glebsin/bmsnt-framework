@@ -22,6 +22,11 @@ pub mod logging;
 pub mod platform;
 #[path = "Statistics/frame_statistics.rs"]
 pub mod statistics;
+
+/// The dev test stand's contract: [`Scene`], [`UiLayer`], [`LayoutConfig`].
+#[cfg(feature = "dev")]
+#[path = "Dev/mod.rs"]
+pub mod dev;
 #[path = "Testing/testing.rs"]
 pub mod testing;
 #[path = "Text/bitmap_font.rs"]

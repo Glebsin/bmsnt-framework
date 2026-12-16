@@ -12,7 +12,7 @@
 //!
 //! Public API is unchanged from the previous single-file `input_core.rs`.
 
-mod actions;
+pub mod actions;
 mod events;
 mod input_manager;
 mod states;

@@ -1,13 +1,13 @@
+use crate::test_scene::TestCase;
 /// stress scene: GPU-animated wobble sprites (target 1% low < 1 ms).
 /// Instances are built ONCE (base position + seed); the per-frame wobble is
 /// computed in the vertex shader from the per-image frame-time uniform, so
 /// the CPU does zero per-frame instance work: no 96 KB re-upload, no CB
 /// re-record, subpixel (unsnapped) motion for smooth movement.
-use crate::graphics::primitives::Rect;
-use crate::graphics::sprites::SpriteBatcher;
-use crate::input::InputCore;
-use crate::testing::test_scene::TestCase;
-use crate::text::Vertex;
+use bmsnt_framework::graphics::primitives::Rect;
+use bmsnt_framework::graphics::sprites::SpriteBatcher;
+use bmsnt_framework::input::InputCore;
+use bmsnt_framework::text::Vertex;
 
 /// 1200 moving rounded sprites (40x30 grid + wobble), covering the FULL game area
 const STRESS_SPRITES: usize = 1200;
@@ -76,6 +76,12 @@ impl TestCase for SpriteBatchScreen {
     /// Static scene: the instance content changes only with the view (the
     /// wobble is GPU-side, from the frame-time uniform), so a constant hash
     /// tells the browser to skip redraws and keep the cached CBs.
+    fn animates(&self) -> bool {
+        // the wobble comes from the frame-time uniform read by the vertex
+        // shader: the cached CB has to run every frame for it to move
+        true
+    }
+
     fn sig(&self, _input: &InputCore) -> Option<u64> {
         match &self.base {
             Some((_, _, vw, vh)) => Some((vw.to_bits() as u64) << 32 | vh.to_bits() as u64),
@@ -120,5 +126,17 @@ impl TestCase for SpriteBatchScreen {
         // uniform in the vertex shader (subpixel, no snapping)
         sprites.push_cached(data, [fb.0, fb.1, fb.2, fb.3])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod animates_tests {
+    use super::*;
+
+    /// The regression guard for the frozen-cubes bug: the wobble lives in the
+    /// vertex shader, so this scene must ask for a real submission every frame.
+    #[test]
+    fn the_sprite_scene_animates_on_the_gpu() {
+        assert!(SpriteBatchScreen::new().animates());
     }
 }

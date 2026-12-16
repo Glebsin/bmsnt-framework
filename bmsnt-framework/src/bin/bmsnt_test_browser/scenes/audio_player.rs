@@ -11,16 +11,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
-use sdl3_sys::everything::*;
+use bmsnt_framework::input::actions::sdl::*;
 
-use crate::audio::feeder::Feeder;
-use crate::audio::pcm::PcmTable;
-use crate::bms::BmsSong;
-use crate::graphics::primitives::Rect;
-use crate::graphics::sprites::SpriteBatcher;
-use crate::input::InputCore;
-use crate::testing::test_scene::TestCase;
-use crate::text::Vertex;
+use crate::test_scene::TestCase;
+use bmsnt_framework::audio::feeder::Feeder;
+use bmsnt_framework::audio::pcm::PcmTable;
+use bmsnt_framework::bms::BmsSong;
+use bmsnt_framework::graphics::primitives::Rect;
+use bmsnt_framework::graphics::sprites::SpriteBatcher;
+use bmsnt_framework::input::InputCore;
+use bmsnt_framework::text::Vertex;
 
 /// Characters the path field accepts, by physical key.
 const TYPED: [(SDL_Scancode, char); 44] = [
@@ -77,8 +77,8 @@ const TYPED: [(SDL_Scancode, char); 44] = [
 struct Session {
     feeder: Feeder,
     /// live counters of the audio stream and the mixer, for the diagnostics block
-    stats: std::sync::Arc<crate::audio::stream::Stats>,
-    info: crate::audio::StreamInfo,
+    stats: std::sync::Arc<bmsnt_framework::audio::stream::Stats>,
+    info: bmsnt_framework::audio::StreamInfo,
     rate: u32,
     /// chart length in seconds, from the last keysound
     duration: f64,
@@ -99,6 +99,10 @@ impl Session {
 struct LoadDone {
     gen: u64,
     result: std::result::Result<Option<BmsSong>, String>,
+    /// length of the chart in seconds, computed on the decode thread: the walk
+    /// over every event (HashMap keyed by sound name) takes ~0.5 s on a dense
+    /// chart, and doing it here is what kept the frame thread busy that long
+    duration: f64,
 }
 
 pub struct AudioPlayerScreen {
@@ -116,6 +120,10 @@ pub struct AudioPlayerScreen {
     load_rx: Receiver<LoadDone>,
     /// a request is in flight, so the status line says so
     loading: bool,
+    /// last drawn view and scale: the signature needs them to know which
+    /// transport plate the cursor is over before the frame is drawn
+    last_view: Rect,
+    last_s: f32,
 }
 
 impl Default for AudioPlayerScreen {
@@ -133,6 +141,16 @@ impl AudioPlayerScreen {
             Ok(value) => value,
             Err(_) => String::new(),
         };
+        // A path given by the environment that does not resolve to a chart is a
+        // fatal configuration error: the browser would otherwise run an empty
+        // scene and report a green frame contract on nothing.
+        if !default_path.is_empty() && default_path != "@clipboard" {
+            if Self::resolve_chart(std::path::Path::new(&default_path)).is_none() {
+                bmsnt_framework::elog!("FATAL: chart not resolvable: {default_path}");
+                bmsnt_framework::logging::shutdown_log();
+                std::process::exit(2);
+            }
+        }
         let (load_tx, load_rx) = mpsc::channel();
         Self {
             path: default_path,
@@ -145,6 +163,8 @@ impl AudioPlayerScreen {
             load_tx,
             load_rx,
             loading: false,
+            last_view: Rect::default(),
+            last_s: 1.0,
         }
     }
 
@@ -187,18 +207,17 @@ impl AudioPlayerScreen {
         if !path.is_dir() {
             return None;
         }
-        let mut charts: Vec<PathBuf> = std::fs::read_dir(path)
-            .ok()?
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.to_ascii_lowercase())
-                        .is_some_and(|e| matches!(e.as_str(), "bms" | "bme" | "bml"))
-            })
-            .collect();
+        let mut charts = charts_in(path);
+        if charts.is_empty() {
+            // a pack root keeps its songs one or two directories down:
+            // `G:\BMS maps\pack\song\chart.bms`. Walking a bounded depth
+            // keeps "paste the pack folder" working without scanning a whole
+            // drive.
+            charts = charts_below(path, 2);
+        }
+        if charts.is_empty() {
+            return None;
+        }
         charts.sort();
         let folder = path.file_name().and_then(|n| n.to_str());
         charts
@@ -277,7 +296,15 @@ impl AudioPlayerScreen {
             .spawn(move || {
                 let result = BmsSong::load_cancellable(&path_buf, &table, Some(&cancel))
                     .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(LoadDone { gen, result });
+                let duration = match &result {
+                    Ok(Some(song)) => song.duration,
+                    _ => 0.0,
+                };
+                let _ = tx.send(LoadDone {
+                    gen,
+                    result,
+                    duration,
+                });
             });
         if let Err(e) = spawned {
             self.loading = false;
@@ -302,7 +329,7 @@ impl AudioPlayerScreen {
                 let title = song.chart.title.clone();
                 let bpm = song.chart.bpm;
                 let events = song.chart.events.len();
-                let duration = song.audio_end_time();
+                let duration = done.duration;
                 if let Some(session) = self.session.as_mut() {
                     session.duration = duration;
                     session.title = title.clone();
@@ -509,6 +536,26 @@ fn transport_icon(
     }
 }
 
+impl AudioPlayerScreen {
+    /// The transport plate under the cursor, in the geometry `draw` lays out.
+    /// The signature and the picture read it from the same place, so the
+    /// highlight can never be one frame behind.
+    fn plate_at(&self, mx: f32, my: f32) -> Option<usize> {
+        let view = self.last_view;
+        let row_y = view.y + view.h - 145.6;
+        let btns_x = view.x + 20.0;
+        (0..TRANSPORT.len()).find(|i| {
+            let plate = Rect {
+                x: btns_x + *i as f32 * PITCH,
+                y: row_y,
+                w: BUTTON,
+                h: BUTTON,
+            };
+            inside(&plate, mx, my)
+        })
+    }
+}
+
 fn inside(r: &Rect, x: f32, y: f32) -> bool {
     x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
 }
@@ -554,8 +601,14 @@ impl TestCase for AudioPlayerScreen {
         for b in self.status.as_bytes() {
             mix(*b as u64);
         }
-        mix(input.mouse_pos().0.to_bits() as u64);
-        mix(input.mouse_pos().1.to_bits() as u64);
+        // the pointer changes exactly one thing here: which transport plate is
+        // lit. Hash that and not the coordinates, so a pointer moving inside a
+        // plate leaves the frame closed.
+        let (mx, my) = (
+            input.mouse_pos().0 / self.last_s,
+            input.mouse_pos().1 / self.last_s,
+        );
+        mix(self.plate_at(mx, my).map_or(0, |i| i as u64 + 1));
         mix(input.mouse_pressed(1) as u64);
         Some(h)
     }
@@ -576,18 +629,33 @@ impl TestCase for AudioPlayerScreen {
     /// feeder owns the transport, so a minimized or occluded window keeps the
     /// chart running without any work from this scene.
     fn tick(&mut self, input: &InputCore) {
+        let t_input = std::time::Instant::now();
         self.input(input);
+        let input_us = t_input.elapsed().as_micros();
         // a finished decode is installed here, never on the decode thread, and
         // only while its generation is still current
         while let Ok(done) = self.load_rx.try_recv() {
-            if let Some(song) = self.accept_load(done) {
+            let t_accept = std::time::Instant::now();
+            let accepted = self.accept_load(done);
+            let accept_us = t_accept.elapsed().as_micros();
+            if input_us + accept_us > 50_000 {
+                bmsnt_framework::elog_rt!(
+                    "tick slow: input {input_us} us, accept_load {accept_us} us"
+                );
+            }
+            if let Some(song) = accepted {
                 if let Some(session) = self.session.as_ref() {
                     session.feeder.load(song);
                     // `BMSNT_AUTOPLAY=1` starts the chart as soon as it is
                     // installed, so a Test Browser run can be scripted instead
                     // of waiting for someone to press Enter
                     if std::env::var("BMSNT_AUTOPLAY").is_ok() {
+                        let t_play = std::time::Instant::now();
                         session.feeder.play();
+                        let play_us = t_play.elapsed().as_micros();
+                        if play_us > 50_000 {
+                            bmsnt_framework::elog!("tick slow: feeder.play {play_us} us");
+                        }
                     }
                 }
             }
@@ -631,9 +699,12 @@ impl TestCase for AudioPlayerScreen {
         // the same design space as `view`
         let (mx, my) = (input.mouse_pos().0 / s, input.mouse_pos().1 / s);
         let clicked = input.mouse_pressed(1);
+        self.last_view = view;
+        self.last_s = s;
+        let plate_hover = self.plate_at(mx, my);
 
         let x = view.x + 8.0;
-        crate::text::build_text_into(
+        bmsnt_framework::text::build_text_into(
             text,
             "AUDIO PLAYER",
             x,
@@ -643,7 +714,7 @@ impl TestCase for AudioPlayerScreen {
             res.1,
             (0.92, 0.92, 0.92),
         );
-        crate::text::build_text_into(
+        bmsnt_framework::text::build_text_into(
             text,
             "Ctrl+V paste path \u{b7} Enter load+play \u{b7} arrows seek 1s \u{b7} Shift+arrows seek 5s",
             x,
@@ -662,7 +733,7 @@ impl TestCase for AudioPlayerScreen {
         let (tail, cut) = Self::tail_that_fits(&self.path, width_chars);
         let mut fx = x;
         if Self::shows_marker(width_chars, cut) {
-            crate::text::build_text_into(
+            bmsnt_framework::text::build_text_into(
                 text,
                 "..",
                 fx,
@@ -674,7 +745,7 @@ impl TestCase for AudioPlayerScreen {
             );
             fx += 12.0;
         }
-        crate::text::build_text_into(
+        bmsnt_framework::text::build_text_into(
             text,
             tail,
             fx,
@@ -754,7 +825,7 @@ impl TestCase for AudioPlayerScreen {
             let height = lines.len() as f32 * 18.0;
             let mut y = (row_top - 24.0 - height).max(view.y + 126.0);
             for line in &lines {
-                crate::text::build_text_into(
+                bmsnt_framework::text::build_text_into(
                     text,
                     line,
                     x,
@@ -771,7 +842,7 @@ impl TestCase for AudioPlayerScreen {
         let (status_line, status_cut) = Self::tail_that_fits(&self.status, width_chars);
         let mut sx = x;
         if Self::shows_marker(width_chars, status_cut) {
-            crate::text::build_text_into(
+            bmsnt_framework::text::build_text_into(
                 text,
                 "..",
                 sx,
@@ -783,7 +854,7 @@ impl TestCase for AudioPlayerScreen {
             );
             sx += 12.0;
         }
-        crate::text::build_text_into(
+        bmsnt_framework::text::build_text_into(
             text,
             status_line,
             sx,
@@ -808,13 +879,7 @@ impl TestCase for AudioPlayerScreen {
         let mut action: Option<Transport> = None;
         for (i, kind) in TRANSPORT.iter().enumerate() {
             let bx = btns_x + i as f32 * PITCH;
-            let plate = Rect {
-                x: bx,
-                y: row_y,
-                w: BUTTON,
-                h: BUTTON,
-            };
-            let hovered = inside(&plate, mx, my);
+            let hovered = plate_hover == Some(i);
             sprites.solid(
                 bx,
                 row_y,
@@ -870,7 +935,7 @@ impl TestCase for AudioPlayerScreen {
         // integer scale: a fractional scale leaves stems of 1 and 2 px inside
         // the same digit, which is exactly the unevenness this fixes
         const STAMP_SCALE: f32 = 2.0;
-        crate::text::build_text_into(
+        bmsnt_framework::text::build_text_into(
             text,
             stamp(&mut position_buf, position),
             btns_x,
@@ -883,7 +948,7 @@ impl TestCase for AudioPlayerScreen {
         let total = stamp(&mut total_buf, duration);
         // 6 px is the font's advance at scale 1
         let w_total = 6.0 * STAMP_SCALE * total.len() as f32;
-        crate::text::build_text_into(
+        bmsnt_framework::text::build_text_into(
             text,
             total,
             btns_x + track_w - w_total,
@@ -991,6 +1056,52 @@ pub(crate) fn stamp<'a>(buf: &'a mut [u8; 5], seconds: f64) -> &'a str {
 #[cfg(test)]
 mod frame_input_tests {
     use super::*;
+
+    /// A pack root keeps its songs one or two directories down, so pasting the
+    /// root has to find the chart instead of reporting NOT FOUND.
+    #[test]
+    fn a_pack_root_resolves_to_a_chart_two_directories_down() {
+        let root = std::env::temp_dir().join(format!("bmsnt_pack_{}", std::process::id()));
+        let song = root.join("pack").join("song");
+        std::fs::create_dir_all(&song).unwrap();
+        let chart = song.join("chart.bms");
+        std::fs::write(
+            &chart,
+            b"#TITLE test
+",
+        )
+        .unwrap();
+        let got = AudioPlayerScreen::resolve_chart(&root);
+        assert_eq!(got.as_deref(), Some(chart.as_path()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The nearest chart wins: a folder with its own chart is not searched
+    /// deeper.
+    #[test]
+    fn a_chart_in_the_folder_itself_beats_a_deeper_one() {
+        let root = std::env::temp_dir().join(format!("bmsnt_pack_near_{}", std::process::id()));
+        let deep = root.join("deeper");
+        std::fs::create_dir_all(&deep).unwrap();
+        let near = root.join("here.bme");
+        std::fs::write(
+            &near,
+            b"#TITLE near
+",
+        )
+        .unwrap();
+        std::fs::write(
+            deep.join("far.bme"),
+            b"#TITLE far
+",
+        )
+        .unwrap();
+        assert_eq!(
+            AudioPlayerScreen::resolve_chart(&root).as_deref(),
+            Some(near.as_path())
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
 
     /// Press `sc` for exactly one frame: level plus the pressed edge, the same
     /// shape `poll` produces.
@@ -1138,6 +1249,7 @@ mod frame_input_tests {
         let late = LoadDone {
             gen: 5,
             result: Err("A finished after the field was cleared".to_string()),
+            duration: 0.0,
         };
         assert!(
             screen.accept_load(late).is_none(),
@@ -1152,6 +1264,7 @@ mod frame_input_tests {
         let stale = LoadDone {
             gen: 6,
             result: Err("decoded the old chart".to_string()),
+            duration: 0.0,
         };
         assert!(
             screen.accept_load(stale).is_none(),
@@ -1171,6 +1284,7 @@ mod frame_input_tests {
         let done = LoadDone {
             gen: 3,
             result: Ok(None),
+            duration: 0.0,
         };
         assert!(screen.accept_load(done).is_none());
         assert_eq!(screen.status, "load cancelled");
@@ -1184,6 +1298,7 @@ mod frame_input_tests {
         let done = LoadDone {
             gen: 1,
             result: Err("chart is not a BMS file".to_string()),
+            duration: 0.0,
         };
         assert!(screen.accept_load(done).is_none());
         assert!(
@@ -1216,7 +1331,7 @@ mod frame_input_tests {
         // the flag is checked before the first file, so not one slot is claimed
         let table = PcmTable::with_capacity(8);
         let dir = std::path::PathBuf::from(".");
-        let mut cache = crate::audio::cache::SoundCache::new();
+        let mut cache = bmsnt_framework::audio::cache::SoundCache::new();
         let cancel = AtomicBool::new(true);
         let report = cache.load_all_cancellable(
             &table,
@@ -1237,7 +1352,7 @@ mod frame_input_tests {
         // is processed (and found missing on disk), the second is never touched
         let table = PcmTable::with_capacity(8);
         let dir = std::path::PathBuf::from(".");
-        let mut cache = crate::audio::cache::SoundCache::new();
+        let mut cache = bmsnt_framework::audio::cache::SoundCache::new();
         let cancel = AtomicBool::new(false);
         let entries = vec![
             ("01".to_string(), "missing-one.wav".to_string()),
@@ -1269,13 +1384,61 @@ mod frame_input_tests {
         drop(cancelled);
         assert_eq!(table.len(), 1, "the prefix moved past the cancelled slot");
         assert!(
-            table.get(crate::audio::pcm::PcmRef(0)).is_none(),
+            table.get(bmsnt_framework::audio::pcm::PcmRef(0)).is_none(),
             "a cancelled slot holds no sample"
         );
 
-        let pcm = crate::audio::pcm::Pcm::constant(0.25, 32, 44_100);
+        let pcm = bmsnt_framework::audio::pcm::Pcm::constant(0.25, 32, 44_100);
         let published = table.insert(pcm).expect("a free slot");
         assert_eq!(table.len(), 2);
         assert!(table.get(published).is_some(), "the published slot reads");
     }
+}
+
+/// The charts directly inside `dir`, unsorted.
+fn charts_in(dir: &std::path::Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                            .is_some_and(|e| matches!(e.as_str(), "bms" | "bme" | "bml"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Charts up to `depth` directories below `dir` (breadth first, so the nearest
+/// pack wins). Stops at the first level that has any.
+fn charts_below(dir: &std::path::Path, depth: usize) -> Vec<PathBuf> {
+    let mut level = vec![dir.to_path_buf()];
+    // the root itself plus `depth` levels below it
+    for _ in 0..=depth {
+        let mut next = Vec::new();
+        let mut found = Vec::new();
+        for d in level {
+            found.extend(charts_in(&d));
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        next.push(p);
+                    }
+                }
+            }
+        }
+        if !found.is_empty() {
+            return found;
+        }
+        level = next;
+        if level.is_empty() {
+            break;
+        }
+    }
+    Vec::new()
 }

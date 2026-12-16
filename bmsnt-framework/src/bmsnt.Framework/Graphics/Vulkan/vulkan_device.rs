@@ -38,6 +38,18 @@ impl Retained {
     }
 }
 
+/// The monitor the window is on, which the exclusive fullscreen mode needs.
+/// Declared here rather than pulled in through a crate feature: it is one call
+/// from `user32` and nothing else in the engine needs GDI.
+fn monitor_of_window(hwnd: *mut c_void) -> *mut c_void {
+    #[link(name = "user32")]
+    extern "system" {
+        fn MonitorFromWindow(hwnd: *mut c_void, flags: u32) -> *mut c_void;
+    }
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+}
+
 pub struct GfxContext {
     /// keeps the Vulkan loader alive; must not be dropped early
     #[allow(dead_code)]
@@ -52,6 +64,11 @@ pub struct GfxContext {
     pub queue_count: u32,
     surface_instance: ash::khr::surface::Instance,
     swapchain_loader: ash::khr::swapchain::Device,
+    /// device-level half of VK_EXT_full_screen_exclusive: `None` when the
+    /// instance did not offer the extension. Present means release/acquire of
+    /// the exclusive mode works, which is what keeps an Alt+Tab from
+    /// recreating the swapchain.
+    full_screen_exclusive: Option<ash::ext::full_screen_exclusive::Device>,
     /// debug messenger, destroyed with the instance (leaking it makes VVL
     /// flag vkDestroyInstance: child objects must be destroyed first)
     debug_messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
@@ -108,6 +125,47 @@ impl GfxContext {
             c"VK_KHR_win32_surface".as_ptr(),
             c"VK_KHR_get_physical_device_properties2".as_ptr(),
         ];
+        // VK_EXT_full_screen_exclusive lets the app release and re-acquire the
+        // exclusive mode around a focus change instead of rebuilding the
+        // swapchain (8 ms on this driver, and the whole display mode with it)
+        // VK_EXT_full_screen_exclusive is a DEVICE extension, but
+        // VkSurfaceFullScreenExclusiveWin32InfoEXT travels in the pNext chain of
+        // vkCreateWin32SurfaceKHR, an INSTANCE call whose chain is validated
+        // against instance extensions — so it is enabled here too.
+        inst_exts.push(c"VK_EXT_full_screen_exclusive".as_ptr());
+        // VK_EXT_full_screen_exclusive is a DEVICE extension (the struct goes
+        // into the surface and swapchain info, but the extension itself is
+        // enabled on the device). Probing it among the instance extensions is
+        // always false — that mistake cost a day of "the driver has no such
+        // thing" when it does.
+        let loader_version = entry
+            .try_enumerate_instance_version()
+            .ok()
+            .flatten()
+            .map(|v| format!("{}.{}.{}", (v >> 22) & 0x7f, (v >> 12) & 0x3ff, v & 0xfff))
+            .unwrap_or_else(|| "1.0".to_string());
+        let all_exts: Vec<String> = entry
+            .enumerate_instance_extension_properties(None)
+            .map(|props| {
+                props
+                    .iter()
+                    .map(|p| {
+                        unsafe { CStr::from_ptr(p.extension_name.as_ptr()) }
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::elog!(
+            "instance: loader {loader_version}, {} extensions: {:?}",
+            all_exts.len(),
+            all_exts
+                .iter()
+                .filter(|e| e.contains("surface") || e.contains("full_screen"))
+                .collect::<Vec<_>>()
+        );
+        // (device-level availability is logged after the physical device is picked)
         if validate {
             let has_layer = entry
                 .enumerate_instance_layer_properties()
@@ -140,9 +198,25 @@ impl GfxContext {
             pp_enabled_extension_names: inst_exts.as_ptr(),
             ..Default::default()
         };
-        let instance = entry
-            .create_instance(&inst_info, None)
-            .map_err(|e| anyhow!("create_instance: {e:?}"))?;
+        let instance = match entry.create_instance(&inst_info, None) {
+            Ok(i) => i,
+            // the loader may refuse: then the monitor-info chain cannot be used
+            // at all and the exclusive mode is out of reach on this setup
+            Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT) => {
+                crate::elog!(
+                    "instance: VK_EXT_full_screen_exclusive refused by the instance — retrying without it"
+                );
+                inst_exts.pop();
+                let inst_info = vk::InstanceCreateInfo {
+                    enabled_extension_count: inst_exts.len() as u32,
+                    ..inst_info
+                };
+                entry
+                    .create_instance(&inst_info, None)
+                    .map_err(|e| anyhow!("create_instance: {e:?}"))?
+            }
+            Err(e) => return Err(anyhow!("create_instance: {e:?}")),
+        };
 
         crate::elog!("instance created");
 
@@ -171,11 +245,44 @@ impl GfxContext {
             return Err(anyhow!("GetModuleHandleW = null"));
         }
         let win32_surface = ash::khr::win32_surface::Instance::load(&entry, &instance);
+        // VkSurfaceFullScreenExclusiveWin32InfoEXT is not optional: without the
+        // monitor in the chain vkAcquireFullScreenExclusiveModeEXT fails with
+        // ERROR_INITIALIZATION_FAILED even when the extension is enabled
+        let hmonitor = monitor_of_window(hwnd);
+        let fse_win32 = vk::SurfaceFullScreenExclusiveWin32InfoEXT {
+            hmonitor: hmonitor as isize,
+            ..Default::default()
+        };
+        crate::elog!(
+            "surface: fse s_type={:?} expected={:?}",
+            fse_win32.s_type,
+            vk::StructureType::SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT
+        );
         let surface_info = vk::Win32SurfaceCreateInfoKHR {
             hinstance: hinstance as isize,
             hwnd: hwnd as isize,
+            // NOT chained: passing VkSurfaceFullScreenExclusiveWin32InfoEXT to
+            // vkCreateWin32SurfaceKHR on this driver (NVIDIA 1.4.321) segfaults
+            // inside the call, before the first log line can even flush. A
+            // surface created this way is the precondition for
+            // APPLICATION_CONTROLLED, so that mode is unusable here until the
+            // structure is accepted — hence DEFAULT below, and the FSE code
+            // stays behind `full_screen_exclusive()`.
+            // NOT chained, and this is now proven, not guessed: the loader
+            // refuses VK_EXT_full_screen_exclusive on the INSTANCE
+            // (ERROR_EXTENSION_NOT_PRESENT, logged above), and with the
+            // structure chained anyway vkCreateWin32SurfaceKHR faults (s_type
+            // was verified correct, hmonitor valid). Without the monitor-info
+            // surface, APPLICATION_CONTROLLED can only fail with
+            // ERROR_INITIALIZATION_FAILED — so the exclusive mode is out of
+            // reach on this setup and the swapchain stays DEFAULT.
+            p_next: ptr::null(),
             ..Default::default()
         };
+        crate::elog!("surface: hmonitor={hmonitor:p}");
+        // flush before the call: a crash inside vkCreateWin32SurfaceKHR would
+        // otherwise lose the lines that say what the chain looked like
+        crate::logging::flush_log();
         let surface = {
             let fp = win32_surface.fp();
             let mut out = vk::SurfaceKHR::null();
@@ -234,7 +341,9 @@ impl GfxContext {
         }
         let (pdevice, qfi) =
             chosen.ok_or_else(|| anyhow!("no device with graphics+present queue"))?;
-        // one queue of the frame family: submit and present run on it
+        // one queue of the frame family: submit and present run on it, and a
+        // second present queue was measured to change nothing (the present cost
+        // is per-call driver work, not contention on the queue)
         let queue_count = 1u32;
 
         let queue_priorities = [1.0f32];
@@ -244,7 +353,22 @@ impl GfxContext {
             p_queue_priorities: queue_priorities.as_ptr(),
             ..Default::default()
         };
-        let dev_exts = [c"VK_KHR_swapchain".as_ptr()];
+        // VK_EXT_full_screen_exclusive lets a focus change be a release/acquire
+        // pair instead of a swapchain rebuild (8 ms and a display mode set)
+        let fse_available = instance
+            .enumerate_device_extension_properties(pdevice)
+            .map(|props| {
+                props.iter().any(|p| {
+                    let name = unsafe { CStr::from_ptr(p.extension_name.as_ptr()) };
+                    name == c"VK_EXT_full_screen_exclusive"
+                })
+            })
+            .unwrap_or(false);
+        crate::elog!("device: VK_EXT_full_screen_exclusive available={fse_available}");
+        let mut dev_exts = vec![c"VK_KHR_swapchain".as_ptr()];
+        if fse_available {
+            dev_exts.push(c"VK_EXT_full_screen_exclusive".as_ptr());
+        }
         // dynamicRendering is core in 1.3 but must be enabled EXPLICITLY via
         // Vulkan13Features (validation checks it, the driver may not)
         let mut vulkan13_features = vk::PhysicalDeviceVulkan13Features {
@@ -264,6 +388,13 @@ impl GfxContext {
             .map_err(|e| anyhow!("create_device: {e:?}"))?;
         let queue = device.get_device_queue(qfi, 0);
         let swapchain_loader = ash::khr::swapchain::Device::load(&instance, &device);
+        let full_screen_exclusive = if fse_available {
+            Some(ash::ext::full_screen_exclusive::Device::load(
+                &instance, &device,
+            ))
+        } else {
+            None
+        };
 
         Ok(Self {
             entry,
@@ -276,6 +407,7 @@ impl GfxContext {
             queue_count,
             surface_instance,
             swapchain_loader,
+            full_screen_exclusive,
             debug_messenger,
             retained: std::sync::Mutex::new(Vec::new()),
         })
@@ -364,6 +496,11 @@ impl GfxContext {
         &self.surface_instance
     }
 
+    /// Device-level VK_EXT_full_screen_exclusive, when the instance offered it.
+    pub fn full_screen_exclusive(&self) -> Option<&ash::ext::full_screen_exclusive::Device> {
+        self.full_screen_exclusive.as_ref()
+    }
+
     pub fn swapchain_loader(&self) -> &ash::khr::swapchain::Device {
         &self.swapchain_loader
     }
@@ -436,7 +573,19 @@ impl GfxContext {
             p_queue_priorities: queue_priorities.as_ptr(),
             ..Default::default()
         };
-        let dev_exts = [c"VK_KHR_swapchain".as_ptr()];
+        let fse_available = instance
+            .enumerate_device_extension_properties(pdevice)
+            .map(|props| {
+                props.iter().any(|p| {
+                    let name = unsafe { CStr::from_ptr(p.extension_name.as_ptr()) };
+                    name == c"VK_EXT_full_screen_exclusive"
+                })
+            })
+            .unwrap_or(false);
+        let mut dev_exts = vec![c"VK_KHR_swapchain".as_ptr()];
+        if fse_available {
+            dev_exts.push(c"VK_EXT_full_screen_exclusive".as_ptr());
+        }
         // dynamicRendering is core in 1.3 but must be enabled EXPLICITLY via
         // Vulkan13Features (validation checks it, the driver may not)
         let mut vulkan13_features = vk::PhysicalDeviceVulkan13Features {

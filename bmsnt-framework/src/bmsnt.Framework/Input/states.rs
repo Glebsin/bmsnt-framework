@@ -48,7 +48,7 @@ impl KeyboardState {
             keys: vec![ButtonState::default(); SCANCODE_COUNT],
         }
     }
-    pub(crate) fn get(&mut self, sc: SDL_Scancode) -> &mut ButtonState {
+    pub fn get(&mut self, sc: SDL_Scancode) -> &mut ButtonState {
         &mut self.keys[(sc.0 as usize) % SCANCODE_COUNT]
     }
     pub(crate) fn clear_edges(&mut self) {

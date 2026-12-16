@@ -2,9 +2,10 @@
 //! whose `sig` hash holds, so the hash has to be stable when nothing visible
 //! changed and to move whenever something does.
 
-use crate::input::InputCore;
-use crate::testing::scenes::audio_player::{self, quant_position, AudioPlayerScreen, SIG_STEP};
-use crate::testing::test_scene::TestCase;
+use crate::scenes::audio_player::{self, quant_position, AudioPlayerScreen, SIG_STEP};
+use crate::test_scene::TestCase;
+use bmsnt_framework::input::actions::sdl::*;
+use bmsnt_framework::input::InputCore;
 
 #[test]
 fn the_signature_holds_still_when_nothing_changes() {

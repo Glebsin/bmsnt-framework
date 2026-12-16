@@ -232,7 +232,9 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>, shared: Arc<Shared>) {
                             playback.load(&song);
                             // the last sample's tail counts: a backing track
                             // that runs past the final note must not park early
-                            length_frames = (song.audio_end_time() * rate as f64) as u64;
+                            // precomputed at decode time: repeating the walk
+                            // here would stall the feeder for the same ~0.5 s
+                            length_frames = (song.duration * rate as f64) as u64;
                             shared.length.store(length_frames, Ordering::Relaxed);
                             playback.start(now);
                         }
@@ -318,7 +320,7 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>, shared: Arc<Shared>) {
             log_at = std::time::Instant::now();
             if let Some(stats) = engine.stats() {
                 let snap = stats.snapshot();
-                crate::elog!(
+                crate::elog_rt!(
                     "live: t {:.2}s state {:?} | mixer applied {} started {} deferred {} stolen {} rejected {} (no_pcm {} no_voice {}) late {} err {}f backlog {} active {} long {} pending peak {} overflow {} | playback queued {} deferred {} late {} lost {} remaining {} carried {} | blocks {} free min {} max {} avg {:.1}",
                     playback.chart_seconds(snap.played),
                     state_code(playback.state()),

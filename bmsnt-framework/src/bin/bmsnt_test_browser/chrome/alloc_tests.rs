@@ -6,9 +6,49 @@
 //! binary's counting allocator, so a reintroduced `Vec::new()` or `format!`
 //! fails here instead of only showing up in a profiler.
 
-use crate::graphics::sprites::SpriteBatcher;
-use crate::testing::audio_tests::{alloc_stats, reset_alloc_stats};
-use crate::testing::ui::{self, Layout, UiBuffers, UiState};
+use bmsnt_framework::graphics::sprites::SpriteBatcher;
+use bmsnt_framework::input::actions::sdl::*;
+use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
+use std::cell::Cell;
+
+thread_local! {
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static FREES: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: AllocLayout) -> *mut u8 {
+        ALLOCS.with(|c| c.set(c.get() + 1));
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: AllocLayout) -> *mut u8 {
+        ALLOCS.with(|c| c.set(c.get() + 1));
+        unsafe { System.alloc_zeroed(l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: AllocLayout, n: usize) -> *mut u8 {
+        ALLOCS.with(|c| c.set(c.get() + 1));
+        unsafe { System.realloc(p, l, n) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: AllocLayout) {
+        FREES.with(|c| c.set(c.get() + 1));
+        unsafe { System.dealloc(p, l) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn alloc_stats() -> (usize, usize) {
+    (ALLOCS.with(|c| c.get()), FREES.with(|c| c.get()))
+}
+
+fn reset_alloc_stats() {
+    ALLOCS.with(|c| c.set(0));
+    FREES.with(|c| c.set(0));
+}
+use crate::chrome::{self, Layout, UiBuffers, UiState};
 
 const RES: (f32, f32) = (1920.0, 1080.0);
 const ITEMS: &[(&str, &str)] = &[
@@ -37,19 +77,16 @@ fn draw(
     status: &str,
 ) -> Frame {
     sprites.begin();
-    ui::draw(
-        sprites,
-        buffers,
-        &Layout::new(),
-        ui,
+    let layout = Layout::new();
+    chrome::list_rows_into(
+        &mut buffers.rows,
+        &mut buffers.seen,
         items,
-        640.0,
-        360.0,
-        RES,
-        status,
-        true,
-        false,
-        true,
+        &ui.expanded_folders,
+    );
+    let hover = chrome::hover_of(&layout, &buffers.rows, true, true, 640.0, 360.0);
+    chrome::draw(
+        sprites, buffers, &layout, ui, items, hover, RES, status, true, false, true,
     );
     Frame {
         verts: buffers.verts.len(),
@@ -136,6 +173,35 @@ fn a_repeated_ui_frame_allocates_nothing() {
     assert_eq!(buffers.caption, "GAME VIEW 16:9  1460x821  RUNNING");
 }
 
+/// The cursor term of the UI signature: moving inside a row keeps it, crossing
+/// into the next row changes it. This is what lets the browser skip the redraw
+/// while the pointer moves and still repaint when the highlight moves.
+#[test]
+fn hover_changes_only_when_the_cursor_crosses_a_row() {
+    let layout = Layout::new();
+    let ui = ui_state();
+    let mut rows = Vec::new();
+    let mut seen = Vec::new();
+    chrome::list_rows_into(&mut rows, &mut seen, ITEMS, &ui.expanded_folders);
+    assert!(rows.len() >= 2, "two rows to move between");
+    let hit = |x: f32, y: f32| chrome::hover_of(&layout, &rows, false, false, x, y);
+
+    let first = &rows[0].rect;
+    let a = hit(first.x + 2.0, first.y + 2.0);
+    let b = hit(first.x + first.w - 2.0, first.y + first.h - 2.0);
+    assert_eq!(a.row, Some(0));
+    assert_eq!(a, b, "moving inside one row keeps the signature");
+
+    let second = &rows[1].rect;
+    let c = hit(second.x + 2.0, second.y + 2.0);
+    assert_eq!(c.row, Some(1));
+    assert_ne!(a, c, "crossing into the next row changes it");
+
+    let none = hit(layout.game.x + 4.0, layout.game.y + 4.0);
+    assert_eq!(none.row, None, "the game view is not a sidebar row");
+    assert_ne!(none, a);
+}
+
 #[test]
 fn a_longer_list_grows_the_buffers_and_then_settles() {
     let mut sprites = SpriteBatcher::empty();
@@ -190,4 +256,25 @@ fn rows_keep_their_order_and_text_lines_keep_their_content() {
     assert_eq!(folders, vec!["AUDIO", "INPUT"]);
     let tests: Vec<_> = buffers.rows.iter().filter_map(|r| r.test).collect();
     assert_eq!(tests, vec![0, 1, 2], "every test row keeps its item index");
+}
+
+/// The clock stamps are drawn every frame, so they must not allocate: with
+/// `format!` this would be two strings per frame for a value that changes once
+/// a second.
+#[test]
+fn a_clock_stamp_needs_no_heap_buffer() {
+    let mut buf = [b'0'; 5];
+    assert_eq!(crate::scenes::audio_player::stamp(&mut buf, 0.0), "00:00");
+    assert_eq!(crate::scenes::audio_player::stamp(&mut buf, 65.0), "01:05");
+    assert_eq!(
+        crate::scenes::audio_player::stamp(&mut buf, 3_599.9),
+        "59:59"
+    );
+
+    reset_alloc_stats();
+    for i in 0..1_000u64 {
+        let _ = crate::scenes::audio_player::stamp(&mut buf, i as f64);
+    }
+    let (allocs, _) = alloc_stats();
+    assert_eq!(allocs, 0, "stamping allocated {allocs} times");
 }

@@ -649,6 +649,10 @@ pub struct BmsSong {
     pub cache: SoundCache,
     pub report: LoadReport,
     pub path: PathBuf,
+    /// length in seconds, computed once when the chart is decoded: the walk
+    /// over every event (a HashMap keyed by sound name) takes ~0.5 s on a dense
+    /// chart, so neither the frame thread nor the feeder may repeat it
+    pub duration: f64,
 }
 
 impl BmsSong {
@@ -751,12 +755,15 @@ impl BmsSong {
         if report.cancelled {
             return Ok(None);
         }
-        Ok(Some(Self {
+        let mut song = Self {
             chart,
             cache,
             report,
             path: path.to_path_buf(),
-        }))
+            duration: 0.0,
+        };
+        song.duration = song.audio_end_time();
+        Ok(Some(song))
     }
 
     /// Keysound events whose sample decoded successfully, as offline-render

@@ -1,6 +1,12 @@
 //! Action mapping: named actions bound to device buttons, with per-frame
 //! computed states (`osu.Framework.Input.FrameworkActionContainer` analog).
 
+/// SDL's own constants and types, re-exported so an application binds keys
+/// without depending on `sdl3-sys` directly.
+pub mod sdl {
+    pub use sdl3_sys::everything::*;
+}
+
 use super::states::{InputState, MOUSE_BUTTONS, PAD_BUTTONS, SCANCODE_COUNT};
 use sdl3_sys::everything::*;
 

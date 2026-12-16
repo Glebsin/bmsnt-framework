@@ -56,32 +56,6 @@ fn build_text_into_does_not_allocate_once_the_buffer_is_warm() {
 }
 
 #[test]
-fn a_clock_stamp_needs_no_heap_buffer() {
-    // the stamps are drawn every frame; `format!` would allocate two strings
-    // per frame for a string that changes once a second
-    let mut buf = [b'0'; 5];
-    assert_eq!(
-        crate::testing::scenes::audio_player::stamp(&mut buf, 0.0),
-        "00:00"
-    );
-    assert_eq!(
-        crate::testing::scenes::audio_player::stamp(&mut buf, 65.0),
-        "01:05"
-    );
-    assert_eq!(
-        crate::testing::scenes::audio_player::stamp(&mut buf, 3_599.9),
-        "59:59"
-    );
-
-    reset_alloc_stats();
-    for i in 0..1_000u64 {
-        let _ = crate::testing::scenes::audio_player::stamp(&mut buf, i as f64);
-    }
-    let (allocs, _) = alloc_stats();
-    assert_eq!(allocs, 0, "stamping allocated {allocs} times");
-}
-
-#[test]
 fn one_shot_build_text_is_sized_for_a_dense_line() {
     // the reserve is a typical glyph, so a full line of the font must build
     // without the vector growing more than once

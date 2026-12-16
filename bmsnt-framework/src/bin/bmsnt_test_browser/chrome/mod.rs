@@ -5,63 +5,21 @@
 
 mod layout;
 
-pub use layout::{folders, list_rows, Layout, ListRow};
+pub use bmsnt_framework::dev::{Hover, ListRow, UiBuffers, UiState};
+pub use layout::{hover_of, list_rows, list_rows_into, Layout};
 
-use crate::graphics::sprites::SpriteBatcher;
-use crate::text::{build_text_into, Vertex};
+use bmsnt_framework::graphics::sprites::SpriteBatcher;
+use bmsnt_framework::text::build_text_into;
 
-use crate::testing::design_palette::*;
-use crate::testing::ui::layout::list_rows_into;
+use crate::design_palette::*;
 
-/// Mutable UI state (selection, running test, expanded folder groups).
-pub struct UiState {
-    pub selected_test: Option<usize>,
-    pub running: bool,
-    /// folder labels whose sidebar groups are expanded
-    pub expanded_folders: Vec<&'static str>,
-}
-
-impl UiState {
-    /// `BMSNT_TEST=<i>` preselects test `i` and auto-starts it (for
-    /// automated runs).
-    pub fn from_env() -> Self {
-        Self {
-            selected_test: std::env::var("BMSNT_TEST")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok()),
-            running: std::env::var("BMSNT_TEST").is_ok(),
-            expanded_folders: Vec::new(),
-        }
-    }
-
-    /// Expand/collapse a folder group.
-    pub fn toggle_folder(&mut self, folder: &'static str) {
-        if let Some(p) = self.expanded_folders.iter().position(|&f| f == folder) {
-            self.expanded_folders.swap_remove(p);
-        } else {
-            self.expanded_folders.push(folder);
-        }
-    }
-}
-
-/// Draw the whole UI: background, panels, buttons and text. `mx`/`my` are
-/// mouse coords in design space, `res` the framebuffer size, `status` the
+/// Draw the whole UI: background, panels, buttons and text. The rows must be
+/// laid out into `buffers` before the call; `hover` is what the cursor is over,
+/// `res` the framebuffer size, `status` the
 /// top-bar status line ("FPS .. FLIP .."), `scene_running` whether a test
 /// scene is active (drives the game-view caption and RUN/STOP colors),
 /// `items` — (display name, folder) of the tests (sidebar rows grouped by
 /// folder).
-/// Buffers the UI layer builds into, owned by the browser and reused every
-/// frame: once a frame of a given shape has been drawn, drawing it again
-/// allocates nothing.
-#[derive(Default)]
-pub struct UiBuffers {
-    pub verts: Vec<Vertex>,
-    pub rows: Vec<ListRow>,
-    pub seen: Vec<&'static str>,
-    /// caption text, formatted in place instead of into a fresh `String`
-    pub caption: String,
-}
-
 #[hotpath::measure]
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
@@ -70,8 +28,7 @@ pub fn draw(
     layout: &Layout,
     ui: &UiState,
     items: &[(&'static str, &'static str)],
-    mx: f32,
-    my: f32,
+    hover: Hover,
     res: (f32, f32),
     status: &str,
     scene_running: bool,
@@ -83,11 +40,10 @@ pub fn draw(
     let UiBuffers {
         verts,
         rows,
-        seen,
         caption,
+        ..
     } = buffers;
     verts.clear();
-    list_rows_into(rows, seen, items, &ui.expanded_folders);
 
     // --- sprites: background, panels, rows ---
     sprites.begin_section(0.0, 0.0, res.0, res.1);
@@ -103,7 +59,7 @@ pub fn draw(
 
     // top bar + screenshot button
     sprites.solid(0.0, 0.0, DESIGN_W, TOP_BAR_H, COL_TOP_BAR, res);
-    let btn_hover = layout.shot_btn.hit(mx, my);
+    let btn_hover = hover.shot;
     sprites.solid(
         layout.shot_btn.x,
         layout.shot_btn.y,
@@ -133,9 +89,9 @@ pub fn draw(
 
     // folder groups: collapsible header rows (styled like the old TESTS
     // header: filled row + white label) + (expanded) test rows
-    for row in rows.iter() {
+    for (i, row) in rows.iter().enumerate() {
+        let hovered = hover.row == Some(i);
         if let Some(_folder) = row.folder {
-            let hovered = row.rect.hit(mx, my);
             sprites.solid(
                 row.rect.x,
                 row.rect.y,
@@ -147,7 +103,6 @@ pub fn draw(
         } else {
             let r = &row.rect;
             let sel = ui.selected_test == row.test;
-            let hovered = r.hit(mx, my);
             if sel || hovered {
                 sprites.solid(
                     r.x,
@@ -177,8 +132,8 @@ pub fn draw(
     // action buttons: only for scenes with RUN/STOP; auto-start scenes have
     // no actions at all
     if ui.selected_test.is_some() && has_actions {
-        let run_hover = layout.run_btn.hit(mx, my);
-        let stop_hover = layout.stop_btn.hit(mx, my);
+        let run_hover = hover.run;
+        let stop_hover = hover.stop;
         sprites.solid(
             layout.run_btn.x,
             layout.run_btn.y,
@@ -371,5 +326,195 @@ pub fn draw(
             res.1,
             COL_TEXT_DIM,
         );
+    }
+}
+
+#[cfg(test)]
+#[path = "alloc_tests.rs"]
+mod alloc_tests;
+
+/// The browser's UI: state, layout, sidebar labels and the buffers a frame is
+/// built into. The host calls these methods and never touches the pieces.
+pub struct BrowserUi {
+    pub state: UiState,
+    pub layout: Layout,
+    pub items: Vec<(&'static str, &'static str)>,
+    /// per scene: it has RUN/STOP actions (an auto-start scene has none)
+    pub actions: Vec<bool>,
+}
+
+impl BrowserUi {
+    pub fn new(
+        state: UiState,
+        items: Vec<(&'static str, &'static str)>,
+        actions: Vec<bool>,
+    ) -> Self {
+        Self {
+            state,
+            layout: Layout::new(),
+            items,
+            actions,
+        }
+    }
+
+    /// Does the selected scene have RUN/STOP actions?
+    pub fn has_actions(&self) -> bool {
+        self.state
+            .selected_test
+            .and_then(|i| self.actions.get(i).copied())
+            .unwrap_or(false)
+    }
+
+    /// Sidebar rows for the current expansion state.
+    pub fn rows(&self) -> Vec<ListRow> {
+        list_rows(&self.items, &self.state.expanded_folders)
+    }
+
+    pub fn rebuild_rows(&mut self, buffers: &mut UiBuffers) {
+        list_rows_into(
+            &mut buffers.rows,
+            &mut buffers.seen,
+            &self.items,
+            &self.state.expanded_folders,
+        );
+    }
+
+    pub fn hover(&self, mx: f32, my: f32) -> Hover {
+        let rows = self.rows();
+        hover_of(
+            &self.layout,
+            &rows,
+            self.state
+                .selected_test
+                .map(|i| i < self.items.len())
+                .unwrap_or(false),
+            self.state.selected_test.is_some(),
+            mx,
+            my,
+        )
+    }
+
+    #[hotpath::measure]
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        sprites: &mut SpriteBatcher,
+        buffers: &mut UiBuffers,
+        hover: Hover,
+        res: (f32, f32),
+        status: &str,
+        scene_running: bool,
+        scene_full: bool,
+        has_actions: bool,
+    ) {
+        self.rebuild_rows(buffers);
+        draw(
+            sprites,
+            buffers,
+            &self.layout,
+            &self.state,
+            &self.items,
+            hover,
+            res,
+            status,
+            scene_running,
+            scene_full,
+            has_actions,
+        );
+    }
+
+    /// Signature of the drawn UI: every input of the draw pass that the host
+    /// does not already carry (selection, expansion, transport).
+    pub fn sig(&self) -> u64 {
+        (self.state.selected_test.unwrap_or(usize::MAX) as u64) << 32
+            | self.state.expanded_folders.len() as u64
+            | (self.state.running as u64) << 40
+    }
+}
+impl bmsnt_framework::dev::UiLayer for BrowserUi {
+    fn draw(
+        &mut self,
+        sprites: &mut SpriteBatcher,
+        buffers: &mut UiBuffers,
+        hover: Hover,
+        res: (f32, f32),
+        status: &str,
+        scene_running: bool,
+        scene_full: bool,
+        has_actions: bool,
+    ) {
+        BrowserUi::draw(
+            self,
+            sprites,
+            buffers,
+            hover,
+            res,
+            status,
+            scene_running,
+            scene_full,
+            has_actions,
+        );
+    }
+
+    fn sig(&self) -> u64 {
+        BrowserUi::sig(self)
+    }
+
+    fn hit_test(&mut self, mx: f32, my: f32) -> Option<bmsnt_framework::dev::UiHit> {
+        use bmsnt_framework::dev::{TransportAction, UiHit};
+        if self.layout.shot_btn.hit(mx, my) {
+            return Some(UiHit {
+                screenshot: true,
+                ..UiHit::default()
+            });
+        }
+        // folder headers toggle in place; a test row is the host's call
+        let rows = self.rows();
+        for row in rows {
+            if !row.rect.hit(mx, my) {
+                continue;
+            }
+            return match row.folder {
+                Some(folder) => {
+                    self.state.toggle_folder(folder);
+                    Some(UiHit::default())
+                }
+                None => Some(UiHit {
+                    scene: row.test,
+                    ..UiHit::default()
+                }),
+            };
+        }
+        if self.state.selected_test.is_some() && self.has_actions() {
+            if self.layout.run_btn.hit(mx, my) {
+                return Some(UiHit {
+                    transport: Some(TransportAction::Play),
+                    ..UiHit::default()
+                });
+            }
+            if self.layout.stop_btn.hit(mx, my) {
+                return Some(UiHit {
+                    transport: Some(TransportAction::Stop),
+                    ..UiHit::default()
+                });
+            }
+        }
+        // the game view is inert: a click there never clears the selection
+        if self.layout.game.hit(mx, my) {
+            return Some(UiHit::default());
+        }
+        None
+    }
+
+    fn hover(&self, mx: f32, my: f32) -> Hover {
+        BrowserUi::hover(self, mx, my)
+    }
+
+    fn select(&mut self, scene: Option<usize>) {
+        self.state.selected_test = scene;
+    }
+
+    fn set_running(&mut self, running: bool) {
+        self.state.running = running;
     }
 }

@@ -295,14 +295,14 @@ impl Mixer {
 
     /// Earliest frame a held start waits for. Test hook: the fast path in
     /// `resolve_due` depends on it and nothing else reports it.
-    #[cfg(test)]
+    #[cfg(feature = "dev")]
     pub fn pending_earliest_for_test(&self) -> u64 {
         self.pending_earliest
     }
 
     /// How many starts are still held. Test hook: a burst that leaves anything
     /// here has lost a start somewhere the counters cannot see.
-    #[cfg(test)]
+    #[cfg(feature = "dev")]
     pub fn pending_len_for_test(&self) -> usize {
         self.store.len()
     }

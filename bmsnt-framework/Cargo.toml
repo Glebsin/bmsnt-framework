@@ -60,9 +60,17 @@ criterion = { version = "0.5", default-features = false }
 
 [[bench]]
 name = "mixer_mix"
+# under src/ with the rest of the code: the crate root keeps only Cargo.toml,
+# Cargo.lock and build.rs
+path = "src/benches/mixer_mix.rs"
 harness = false
 
 [features]
+# test utilities and the `*_for_test` accessors: on by default so `cargo test`
+# behaves as before; `--no-default-features` builds the engine without any test
+# surface
+default = ["dev"]
+dev = []
 audio-probe = []
 hotpath = ["hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
@@ -80,5 +88,22 @@ naga = { version = "30", features = ["wgsl-in", "spv-out"] }
 [profile.release]
 opt-level = 3
 lto = "fat"
-codegen-units = 1
+# 16 units: single-unit builds used to crash inside vkAcquireNextImageKHR, and
+# that turned out to be a dangling pointer to the swapchain function table
+# (fixed by owning the loader in Swapchain), not codegen: the canary profile
+# below builds and runs. A single CGU measured 11 frames over budget in the
+# audio scene (8 present spikes, 3 our code) against 0 at 16, but those two runs
+# were taken in different machine states and are NOT an interleaved A/B, so the
+# cost of CGU=1 is unconfirmed. Flip this to 1 for the tighter codegen, then
+# confirm with an interleaved A/B before believing the difference.
+codegen-units = 16
 panic = "abort"
+
+# The bug canary: the configuration in which the dangling swapchain
+# function-table pointer used to fire (2026-12-14). The defect is fixed by
+# owning the loader, so this profile now matches release; it stays as a
+# one-command reproduction of the defect class — `cargo build --profile
+# ub-canary` and the binary must start and run.
+[profile.ub-canary]
+inherits = "release"
+codegen-units = 1

@@ -63,3 +63,14 @@ pub const COL_TEXT: Color = (0.92, 0.92, 0.92);
 pub const COL_TEXT_DIM: Color = (0.55, 0.55, 0.55);
 pub const COL_GAME_BG: Color = (0.0, 0.0, 0.0);
 pub const COL_BORDER: Color = (0.13, 0.13, 0.13);
+
+/// The palette's numbers as the host's plain configuration.
+pub fn layout_config() -> bmsnt_framework::dev::LayoutConfig {
+    bmsnt_framework::dev::LayoutConfig {
+        design_w: DESIGN_W as f32,
+        design_h: DESIGN_H as f32,
+        sidebar_w: SIDEBAR_W as f32,
+        top_bar_h: TOP_BAR_H as f32,
+        actions_w: ACTIONS_W as f32,
+    }
+}

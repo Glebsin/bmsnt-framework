@@ -23,9 +23,12 @@ pub enum Acquire {
 
 pub struct Swapchain {
     handle: vk::SwapchainKHR,
-    /// swapchain function-table pointer; the table lives in GfxContext,
-    /// which outlives the swapchain
-    fp: *const ash::khr::swapchain::DeviceFn,
+    /// the loader OWNS the swapchain function table. A raw pointer into it is
+    /// not usable: `GfxContext` is moved into the host after the swapchain is
+    /// created, so a pointer taken here dangles the moment the context moves
+    /// (the table read back as zero and `acquire` jumped through a null
+    /// function pointer).
+    loader: Option<ash::khr::swapchain::Device>,
     pub images: Vec<vk::Image>,
     /// done semaphores: one per SWAPCHAIN IMAGE, not per frame in flight.
     /// A fence only guarantees the end of queue_submit; present waits on the
@@ -36,6 +39,10 @@ pub struct Swapchain {
     pub format: vk::Format,
     pub extent: vk::Extent2D,
     pub present_mode: vk::PresentModeKHR,
+    /// images asked for at creation; the driver may hand back more
+    pub requested_images: u32,
+    /// the surface capability minimum, logged next to what was asked for
+    pub caps_min_images: u32,
 }
 
 impl Swapchain {
@@ -68,7 +75,12 @@ impl Swapchain {
         }
     }
 
-    pub unsafe fn new(ctx: &GfxContext) -> Result<Self> {
+    /// Create a swapchain. `old` is the swapchain being replaced: passing it
+    /// lets the driver reuse the surface's images and memory instead of
+    /// building a fresh chain from nothing, which is most of the cost of a
+    /// mode switch. The caller owns the old handle and must keep it alive
+    /// until this returns.
+    pub unsafe fn new(ctx: &GfxContext, old: Option<vk::SwapchainKHR>) -> Result<Self> {
         let device = ctx.device();
         let sfp = ctx.surface_instance().fp();
 
@@ -134,7 +146,22 @@ impl Swapchain {
             return Err(anyhow!("drawable extent is 0x0 (window minimized?)"));
         }
 
+        // DEFAULT, not APPLICATION_CONTROLLED: the latter needs a surface created
+        // with VkSurfaceFullScreenExclusiveWin32InfoEXT, and chaining that
+        // structure into vkCreateWin32SurfaceKHR faults on this driver (see
+        // vulkan_device.rs). Without it create fails with
+        // ERROR_INITIALIZATION_FAILED, which is exactly what we measured.
+        let use_fse = false;
+        let fse_info = vk::SurfaceFullScreenExclusiveInfoEXT {
+            full_screen_exclusive: vk::FullScreenExclusiveEXT::APPLICATION_CONTROLLED,
+            ..Default::default()
+        };
         let sc_info = vk::SwapchainCreateInfoKHR {
+            p_next: if use_fse {
+                &fse_info as *const _ as *const _
+            } else {
+                ptr::null()
+            },
             surface: ctx.surface(),
             min_image_count: image_count,
             image_format: format.format,
@@ -147,11 +174,12 @@ impl Swapchain {
             composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
             present_mode,
             clipped: vk::TRUE,
+            old_swapchain: old.unwrap_or(vk::SwapchainKHR::null()),
             ..Default::default()
         };
 
-        let loader = ctx.swapchain_loader();
-        let fp = loader.fp() as *const ash::khr::swapchain::DeviceFn;
+        let loader = ctx.swapchain_loader().clone();
+        let fp = loader.fp();
         let handle = {
             let fp = loader.fp();
             let mut out = vk::SwapchainKHR::null();
@@ -168,13 +196,13 @@ impl Swapchain {
             Ok(v) => v,
             Err(e) => {
                 // partial: the swapchain itself is already created
-                ((*fp).destroy_swapchain_khr)(device.handle(), handle, ptr::null());
+                (fp.destroy_swapchain_khr)(device.handle(), handle, ptr::null());
                 return Err(e);
             }
         };
         if images.is_empty() {
             // partial: the swapchain itself is already created
-            ((*fp).destroy_swapchain_khr)(device.handle(), handle, ptr::null());
+            (fp.destroy_swapchain_khr)(device.handle(), handle, ptr::null());
             return Err(anyhow!("swapchain has no images"));
         }
         let mut done_sems: Vec<vk::Semaphore> = Vec::with_capacity(images.len());
@@ -186,7 +214,7 @@ impl Swapchain {
                     for s in done_sems.drain(..) {
                         device.destroy_semaphore(s, None);
                     }
-                    ((*fp).destroy_swapchain_khr)(device.handle(), handle, ptr::null());
+                    (fp.destroy_swapchain_khr)(device.handle(), handle, ptr::null());
                     return Err(anyhow!("done sem: {e:?}"));
                 }
             }
@@ -194,19 +222,21 @@ impl Swapchain {
 
         Ok(Self {
             handle,
-            fp,
+            loader: Some(loader),
             images,
             done_sems,
             format: format.format,
             extent,
             present_mode,
+            requested_images: image_count,
+            caps_min_images: caps.min_image_count,
         })
     }
 
     /// vkAcquireNextImageKHR with an infinite timeout and the frame semaphore.
     pub unsafe fn acquire(&self, device: &ash::Device, img_sem: vk::Semaphore) -> Result<Acquire> {
         let mut idx = 0u32;
-        let r = ((*self.fp).acquire_next_image_khr)(
+        let r = (self.fp().acquire_next_image_khr)(
             device.handle(),
             self.handle,
             u64::MAX,
@@ -238,7 +268,30 @@ impl Swapchain {
             p_image_indices: &img_idx,
             ..Default::default()
         };
-        let r = ((*self.fp).queue_present_khr)(queue, &present);
+        let r = (self.fp().queue_present_khr)(queue, &present);
+        match r {
+            vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR => Ok(()),
+            other => Err(other),
+        }
+    }
+
+    /// Present again without waiting on a semaphore: legal only for an image
+    /// whose content is already complete and unchanged, where no submission
+    /// has to finish before the flip. This is the cheapest frame the app can
+    /// make: one acquire and one present.
+    pub unsafe fn present_without_wait(
+        &self,
+        queue: vk::Queue,
+        img_idx: u32,
+    ) -> Result<(), vk::Result> {
+        let present = vk::PresentInfoKHR {
+            wait_semaphore_count: 0,
+            swapchain_count: 1,
+            p_swapchains: &self.handle,
+            p_image_indices: &img_idx,
+            ..Default::default()
+        };
+        let r = (self.fp().queue_present_khr)(queue, &present);
         match r {
             vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR => Ok(()),
             other => Err(other),
@@ -253,6 +306,44 @@ impl Swapchain {
         self.done_sems[img_idx]
     }
 
+    /// Take the exclusive fullscreen mode. Until this succeeds the swapchain is
+    /// created but not shown exclusively; the point of the call is that a later
+    /// focus change only needs [`release_exclusive`](Self::release_exclusive).
+    pub unsafe fn acquire_exclusive(&self, ctx: &GfxContext) -> Result<()> {
+        let Some(fse) = ctx.full_screen_exclusive() else {
+            return Ok(());
+        };
+        match fse.acquire_full_screen_exclusive_mode(self.handle) {
+            Ok(()) => Ok(()),
+            Err(vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => {
+                Err(anyhow!("exclusive mode lost on acquire"))
+            }
+            Err(vk::Result::ERROR_INITIALIZATION_FAILED) => {
+                Err(anyhow!("exclusive mode could not be acquired"))
+            }
+            Err(e) => Err(anyhow!("acquire exclusive: {e:?}")),
+        }
+    }
+
+    /// Give the exclusive mode back (focus loss). The swapchain stays valid:
+    /// this is the alternative to rebuilding it.
+    pub unsafe fn release_exclusive(&self, ctx: &GfxContext) -> Result<()> {
+        let Some(fse) = ctx.full_screen_exclusive() else {
+            return Ok(());
+        };
+        fse.release_full_screen_exclusive_mode(self.handle)
+            .map_err(|e| anyhow!("release exclusive: {e:?}"))
+    }
+
+    /// The swapchain function table, owned by this value and therefore valid
+    /// wherever the swapchain itself is.
+    fn fp(&self) -> &ash::khr::swapchain::DeviceFn {
+        self.loader
+            .as_ref()
+            .expect("swapchain loader used after destroy")
+            .fp()
+    }
+
     #[allow(dead_code)]
     pub fn handle(&self) -> vk::SwapchainKHR {
         self.handle
@@ -263,7 +354,7 @@ impl Swapchain {
     pub fn null() -> Self {
         Self {
             handle: vk::SwapchainKHR::null(),
-            fp: ptr::null(),
+            loader: None,
             images: Vec::new(),
             done_sems: Vec::new(),
             format: vk::Format::UNDEFINED,
@@ -272,6 +363,8 @@ impl Swapchain {
                 height: 0,
             },
             present_mode: vk::PresentModeKHR::FIFO,
+            requested_images: 0,
+            caps_min_images: 0,
         }
     }
 
@@ -283,7 +376,7 @@ impl Swapchain {
         for s in &self.done_sems {
             device.destroy_semaphore(*s, None);
         }
-        ((*self.fp).destroy_swapchain_khr)(device.handle(), self.handle, ptr::null());
+        (self.fp().destroy_swapchain_khr)(device.handle(), self.handle, ptr::null());
     }
 }
 

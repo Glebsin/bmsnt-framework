@@ -3,13 +3,13 @@
 //! pressed keys highlight, and the readable key combination string is shown
 //! below ("pressed:").
 
-use crate::graphics::primitives::Rect;
-use crate::graphics::sprites::SpriteBatcher;
-use crate::input::InputCore;
-use crate::testing::test_scene::TestCase;
-use crate::text::Vertex;
+use crate::test_scene::TestCase;
+use bmsnt_framework::graphics::primitives::Rect;
+use bmsnt_framework::graphics::sprites::SpriteBatcher;
+use bmsnt_framework::input::InputCore;
+use bmsnt_framework::text::Vertex;
 
-use sdl3_sys::everything::*;
+use bmsnt_framework::input::actions::sdl::*;
 
 /// One physical keycap: scancode + display label + width in key units.
 struct Cap {
@@ -285,7 +285,7 @@ impl TestCase for KeyCombinationScreen {
                 );
                 // keycap label: dark on the pressed (bright) cap, dim otherwise
                 let lw = cap.label.chars().count() as f32 * 6.0 * LABEL_SCALE;
-                text.extend(crate::text::build_text(
+                text.extend(bmsnt_framework::text::build_text(
                     cap.label,
                     x + (w - lw) / 2.0,
                     y + (KEY_H - 7.0 * LABEL_SCALE) / 2.0,
@@ -322,7 +322,7 @@ impl TestCase for KeyCombinationScreen {
                 res,
             );
             let lw = label.len() as f32 * 6.0 * LABEL_SCALE;
-            text.extend(crate::text::build_text(
+            text.extend(bmsnt_framework::text::build_text(
                 label,
                 x + (w - lw) / 2.0,
                 y + (KEY_H - 7.0 * LABEL_SCALE) / 2.0,
@@ -352,7 +352,7 @@ impl TestCase for KeyCombinationScreen {
             .min(3.0)
             .max(1.0);
         let lw = line.chars().count() as f32 * 6.0 * scale;
-        text.extend(crate::text::build_text(
+        text.extend(bmsnt_framework::text::build_text(
             &line,
             cx - lw / 2.0,
             y,

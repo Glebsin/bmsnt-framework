@@ -1,58 +1,93 @@
-//! TestApp: test browser for engine features (proving ground).
-//! Thin shell: the whole browser lives in the framework library
-//! (`bmsnt_framework::testing`).
-
-// no console: a visible console forces DWM composition instead of flip.
-// The profiling build is the exception: hotpath prints its report on exit.
+//! Test browser: thin shell, the loop lives in the library (`dev::GameHost`).
 #![cfg_attr(not(feature = "hotpath"), windows_subsystem = "windows")]
 
+mod chrome;
+mod design_palette;
+mod scenes;
+mod test_scene;
+
 use anyhow::Result;
+use bmsnt_framework::dev::{GameHost, RendererTarget, Scene, UiLayer};
 
 #[hotpath::main]
 fn main() -> Result<()> {
     bmsnt_framework::logging::init_log("bmsnt_test_browser.log");
-
-    // panics abort silently (windows subsystem has no console) — log them
     std::panic::set_hook(Box::new(|info| {
         bmsnt_framework::elog!("PANIC: {info}");
+        bmsnt_framework::logging::flush_log();
     }));
-
-    // high priority: fewer scheduling jitters; failure is logged, not fatal
-    unsafe {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS,
-        };
-        if SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) == 0 {
-            bmsnt_framework::elog!("SetPriorityClass(HIGH_PRIORITY_CLASS) failed");
-        }
-    }
-    // optional main-thread core pinning (benchmarking aid, off by default):
-    // BMSNT_AFFINITY=<hex mask> pins the main thread, e.g. BMSNT_AFFINITY=FC
-    // = cores 2..7 — keeps it away from core 0 where dxgkrnl DPCs land.
-    if let Ok(mask) = std::env::var("BMSNT_AFFINITY") {
-        let mask = usize::from_str_radix(mask.trim().trim_start_matches("0x"), 16).unwrap_or(0);
-        if mask != 0 {
-            unsafe {
-                use windows_sys::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadAffinityMask,
-                };
-                let old = SetThreadAffinityMask(GetCurrentThread(), mask);
-                if old == 0 {
-                    bmsnt_framework::elog!("SetThreadAffinityMask({mask}) failed");
-                } else {
-                    bmsnt_framework::elog!("main thread affinity: {mask:#x} (was {old:#x})");
-                }
+    // 1 ms timer resolution: without it every timed wait (the audio stream's
+    // WaitForSingleObject, the acquire deadline) rounds up to the 15.6 ms
+    // system tick, and the loop drops a whole quantum. For a rhythm game this
+    // is not cosmetic — it is the audio thread's wait granularity.
+    timer_resolution::raise();
+    // The frame loop gets a large stack: an exe's main thread only gets 1 MB and
+    // the render path's frame locals are deep.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| unsafe {
+            if let Err(e) = run() {
+                bmsnt_framework::elog!("FATAL: {e:?}");
+                bmsnt_framework::logging::flush_log();
+                eprintln!("FATAL: {e:?}");
+                std::process::exit(1);
             }
-        }
-    }
-    // log fatal errors: GUI-subsystem has no console, an unlogged error
-    // means a silent death with an empty-looking log
-    unsafe {
-        if let Err(e) = bmsnt_framework::testing::run() {
-            bmsnt_framework::elog!("FATAL: {e:?}");
-            std::process::exit(1);
-        }
-    }
+        })?
+        .join()
+        .ok();
     bmsnt_framework::elog!("exit: clean");
+    // drain the writer: after this the log file is complete on disk
+    bmsnt_framework::logging::shutdown_log();
+    timer_resolution::restore();
     Ok(())
+}
+
+/// 1 ms system timer resolution for the process lifetime.
+///
+/// Without it every timed wait rounds up to the 15.6 ms system tick: the audio
+/// stream's `WaitForSingleObject(_, 200)` and the swapchain acquire deadline
+/// both stop granular, and the frame loop drops a whole quantum at a time
+/// (measured as rare 16.2-16.4 ms intervals in the scene modes and none in the
+/// idle mode). `winmm` is linked for exactly these two calls.
+mod timer_resolution {
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(period: u32) -> u32;
+        fn timeEndPeriod(period: u32) -> u32;
+    }
+
+    pub fn raise() {
+        unsafe { timeBeginPeriod(1) };
+    }
+
+    pub fn restore() {
+        unsafe { timeEndPeriod(1) };
+    }
+}
+
+/// Boot: the application supplies its scenes, its UI and the layout numbers.
+unsafe fn run() -> Result<()> {
+    #[cfg(feature = "profiling")]
+    let _tracy = tracy_client::Client::start();
+    let scenes: Vec<Box<dyn Scene>> = vec![
+        Box::new(scenes::AudioPlayerScreen::new()),
+        Box::new(scenes::SpriteBatchScreen::new()),
+        Box::new(scenes::KeyCombinationScreen::new()),
+    ];
+    let items = scenes.iter().map(|s| (s.name(), s.folder())).collect();
+    let actions = scenes.iter().map(|s| !s.auto_start()).collect();
+    let ui: Box<dyn UiLayer> = Box::new(chrome::BrowserUi::new(
+        chrome::UiState::from_env(),
+        items,
+        actions,
+    ));
+    let result = GameHost::new(
+        RendererTarget::from_env(),
+        design_palette::layout_config(),
+        scenes,
+        ui,
+    )?
+    .run();
+    bmsnt_framework::elog!("exit: run complete");
+    result
 }

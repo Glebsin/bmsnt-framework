@@ -8,4 +8,9 @@
 #[derive(Default)]
 pub struct FrameEvents {
     pub quit: bool,
+    /// the window lost focus this frame: give the exclusive fullscreen mode
+    /// back before the driver decides to do it itself
+    pub focus_lost: bool,
+    /// the window came back: take the mode again
+    pub focus_gained: bool,
 }

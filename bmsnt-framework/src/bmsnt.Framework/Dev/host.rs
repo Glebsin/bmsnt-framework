@@ -17,15 +17,11 @@ use crate::graphics::vulkan::renderer::{FrameError, Renderer};
 use crate::graphics::vulkan::swapchain::{Acquire, Swapchain};
 use crate::input::{Binding, InputCore};
 use crate::platform::window::Window;
-use crate::statistics::{FrameStats, WARMUP_MS};
+use crate::statistics::{FrameStats, Stage, WARMUP_MS};
 use crate::text::MAX_VERTS;
 
+use crate::dev::{Hover, LayoutConfig, RendererTarget, Scene, Scheduler, UiBuffers, UiLayer};
 use crate::graphics::primitives::Rect;
-use crate::testing::design_palette::{ACTIONS_W, DESIGN_H, DESIGN_W, SIDEBAR_W, TOP_BAR_H};
-use crate::testing::scenes::{AudioPlayerScreen, KeyCombinationScreen, SpriteBatchScreen};
-use crate::testing::test_scene::TestCase;
-use crate::testing::ui;
-use crate::testing::ui::{Layout, UiState};
 
 const STATS_WINDOW_MS: u64 = 250;
 
@@ -34,31 +30,51 @@ const FIXED_DT: f64 = 1.0 / 120.0;
 
 /// Frame signature: everything the idle UI's geometry depends on. When it
 /// does not change and no scene runs, the sprite/text data and command
-/// buffers are left untouched (zero re-record cost).
+/// buffers are left untouched (zero re-record cost). The cursor enters it as
+/// the hover state, not as raw coordinates: moving inside one row changes
+/// nothing, crossing into another row redraws the frame.
 type UiSig = (
-    u32,
-    u32, // mouse x, y
+    Hover, // what the cursor is over
     i64,
-    u64,           // fps text
-    bool,          // flip status
-    usize,         // ui.expanded_folders.len()
-    Option<usize>, // ui.selected_test
-    bool,          // ui.running
+    u64,  // fps text
+    bool, // flip status
+    u64,  // the UI's own state (selection, expansion, transport)
     u32,
     u32, // framebuffer size
 );
 
+/// Off by default: two `GetThreadTimes` calls per frame cost ~2-4 us, which is
+/// real money in a 130 us frame. Turn it on to re-measure whether the present
+/// call burns CPU or waits on the flip queue (measured 2026-12-14: it burns —
+/// cpu/wall was 1.0 on every window).
+const PRESENT_CPU_PROBE: bool = false;
+
+/// Thread CPU time in 100 ns units, for telling a spinning present from a
+/// waiting one. Returns 0 on failure (the ratio then reads as 0).
+unsafe fn thread_cpu_100ns() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    if GetThreadTimes(
+        GetCurrentThread(),
+        &mut created,
+        &mut exited,
+        &mut kernel,
+        &mut user,
+    ) == 0
+    {
+        return 0;
+    }
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+    ticks(kernel) + ticks(user)
+}
+
 /// Run the test browser to completion. `Err` = fatal (logged by main).
 /// No NVML clock locking: it requires admin rights; the boost governor
-/// raises clocks under load on its own.
-pub unsafe fn run() -> Result<()> {
-    // Tracy client (feature "profiling"); without the feature this is a no-op
-    #[cfg(feature = "profiling")]
-    let _tracy = tracy_client::Client::start();
-    let result = Game::new()?.run();
-    crate::elog!("exit: run complete");
-    result
-}
 
 /// Outcome of one acquire attempt on the frame path.
 enum Acquired {
@@ -80,7 +96,7 @@ enum AfterSubmit {
     RebuildDevice,
 }
 
-struct Game {
+pub struct GameHost {
     ctx: GfxContext,
     swapchain: Swapchain,
     renderer: Renderer,
@@ -91,6 +107,13 @@ struct Game {
     /// so signaling implies that submit completed and consumed the slot's
     /// acquire semaphore, which can therefore be re-signaled safely.
     slot_last_img: Vec<Option<usize>>,
+    /// revision each swapchain image currently holds
+    img_rev: Vec<u64>,
+    /// content revision of the picture the UI and the scene describe; every
+    /// change bumps it, and an image that already holds this revision is
+    /// presented again without any GPU work
+    content_rev: u64,
+
     /// per-image in-flight flag: true from submit until the image's fence is
     /// waited. Slots < swapchain images (BMSNT_FIF 4, 7 images) means one
     /// image can be acquired again while its previous CB still executes —
@@ -100,8 +123,17 @@ struct Game {
     input: InputCore,
     act_quit: crate::input::ActionId,
     act_shot: crate::input::ActionId,
-    ui: UiState,
-    screens: Vec<Box<dyn TestCase>>,
+    ui: Box<dyn UiLayer>,
+    /// UI buffers: the frame is built into them, the host uploads them
+    ui_buffers: UiBuffers,
+    /// off-frame work: encoding, file writes, anything that must not happen
+    /// inside a frame
+    scheduler: Scheduler,
+    /// mirror of the selection: which scene ticks and which is drawn
+    selected: Option<usize>,
+    /// mirror of the transport state
+    playing: bool,
+    screens: Vec<Box<dyn crate::dev::Scene>>,
     stats: FrameStats,
     /// seconds since app start; drives the test scenes
     t_start: Instant,
@@ -113,34 +145,45 @@ struct Game {
     /// last scene change signature (see TestCase::sig); redraws are skipped
     /// while it stays equal
     last_scene_sig: Option<Option<u64>>,
+    /// `BMSNT_OFFSCREEN=1`: render into one acquired image and never present.
+    /// Gives `present == 0` so the frame cost (wait + upload + record + submit)
+    /// can be measured without the flip queue.
+    offscreen: bool,
+    /// the image the offscreen target owns: acquired once, never handed back
+    pinned_img: u32,
     /// BMSNT_NOSPRITES read once at init (not per frame)
     no_sprites: bool,
-    /// static (display name, folder) of the tests (sidebar grouping)
-    screen_items: Vec<(&'static str, &'static str)>,
     /// scratch buffer: static UI text + dynamic scene text, uploaded as one
     /// text-vertex layer
     text_scratch: Vec<crate::text::Vertex>,
     /// the scene's own text vertices, reused every frame instead of allocating
     scene_text: Vec<crate::text::Vertex>,
-    /// cached UI layer: instances after ui::draw and text verts (reused while
+    /// cached UI layer: instances after `UiLayer::draw` and text verts (reused while
     /// a scene runs — the UI does not change frame to frame)
     ui_snap: Vec<f32>,
     /// true while a swapchain recreation is deferred (drawable is 0x0)
     recreate_deferred: bool,
-    /// UI text/rows/seen/caption buffers, reused every frame
-    ui_buffers: crate::testing::ui::UiBuffers,
     /// status line, formatted in place instead of into a fresh `String`
     ui_status: String,
+    /// design-space numbers the loop lays out with; the palette stays in the
+    /// application and is handed over as values
+    layout: LayoutConfig,
     /// last field: must be dropped AFTER ctx (the surface holds the hwnd)
     window: Window,
 }
 
-impl Game {
+impl GameHost {
     /// Boot: window -> gfx context -> swapchain/renderer/sprites -> input/UI.
-    unsafe fn new() -> Result<Self> {
+    /// Boot with the application's scenes and UI.
+    pub unsafe fn new(
+        target: RendererTarget,
+        layout: LayoutConfig,
+        mut scenes: Vec<Box<dyn Scene>>,
+        mut ui: Box<dyn UiLayer>,
+    ) -> Result<Self> {
         let window = Window::new("bmsnt-test-browser", 1920, 1080)?;
         let ctx = GfxContext::new(window.hwnd())?;
-        let swapchain = Swapchain::new(&ctx)?;
+        let swapchain = Swapchain::new(&ctx, None)?;
         let mut renderer = Renderer::new(&ctx, swapchain.image_count())?;
         renderer.create_swapchain_objects(&ctx, &swapchain)?;
         let sprites = SpriteBatcher::new(&ctx, swapchain.image_count())?;
@@ -160,28 +203,22 @@ impl Game {
         let act_quit = input.map(
             "quit",
             &[
-                Binding::Key(sdl3_sys::everything::SDL_Scancode::ESCAPE),
-                Binding::Pad(sdl3_sys::everything::SDL_GamepadButton::START),
+                Binding::Key(crate::input::actions::sdl::SDL_Scancode::ESCAPE),
+                Binding::Pad(crate::input::actions::sdl::SDL_GamepadButton::START),
             ],
         );
         let act_shot = input.map(
             "screenshot",
-            &[Binding::Key(sdl3_sys::everything::SDL_Scancode::F12)],
+            &[Binding::Key(crate::input::actions::sdl::SDL_Scancode::F12)],
         );
 
-        let mut screens: Vec<Box<dyn TestCase>> = vec![
-            Box::new(AudioPlayerScreen::new()),
-            Box::new(SpriteBatchScreen::new()),
-            Box::new(KeyCombinationScreen::new()),
-        ];
-        let screen_items: Vec<(&'static str, &'static str)> =
-            screens.iter().map(|t| (t.name(), t.folder())).collect();
-
-        // groups start collapsed; only the folder of the scene that was open
-        // at the last clean exit is expanded (persisted next to the exe),
-        // and the scene is restored in its last state (running or idle)
-        let mut ui = UiState::from_env();
-        if ui.selected_test.is_none() {
+        // the selection comes from the environment or from the last clean
+        // exit; the host only reports it to the UI and activates the scene
+        let mut selected = std::env::var("BMSNT_TEST")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok());
+        let mut playing = std::env::var("BMSNT_TEST").is_ok();
+        if selected.is_none() {
             if let Ok(s) = std::fs::read_to_string(state_path()) {
                 // format: "<scene index> <running: 0|1>"
                 let mut it = s.split_whitespace();
@@ -192,24 +229,27 @@ impl Game {
                     .map(|v| v != 0)
                     .unwrap_or(false);
                 if let Some(i) = idx {
-                    if i < screens.len() {
-                        ui.selected_test = Some(i);
-                        ui.running = running;
+                    if i < scenes.len() {
+                        selected = Some(i);
+                        playing = running;
                     }
                 }
             }
         }
-        if let Some(i) = ui.selected_test.filter(|&i| i < screens.len()) {
-            ui.expanded_folders.push(screens[i].folder());
+        if let Some(i) = selected.filter(|&i| i < scenes.len()) {
+            ui.select(Some(i));
+            ui.set_running(playing);
             // the restored scene opens exactly as it would on a click
-            screens[i].activate();
+            scenes[i].activate();
         }
 
         crate::elog!(
-            "bmsnt_test_browser swapchain: {}x{} images={} present_mode={:?}",
+            "bmsnt_test_browser swapchain: {}x{} images={} (min {}, requested {}) present_mode={:?}",
             swapchain.extent.width,
             swapchain.extent.height,
             swapchain.image_count(),
+            swapchain.caps_min_images,
+            swapchain.requested_images,
             swapchain.present_mode
         );
 
@@ -223,12 +263,18 @@ impl Game {
             frames,
             slot_last_img,
             img_pending: vec![false; image_count],
+            content_rev: 1,
+            img_rev: vec![0; image_count],
             input,
             act_quit,
             act_shot,
             ui,
-            screens,
-            stats: FrameStats::new(sdl3_sys::everything::SDL_GetTicks()),
+            ui_buffers: UiBuffers::default(),
+            scheduler: Scheduler::new(8),
+            selected,
+            playing,
+            screens: scenes,
+            stats: FrameStats::new(crate::platform::ticks_ms()),
             t_start: Instant::now(),
             last_sig: None,
             // last state persisted to disk: (active scene, running); written
@@ -236,18 +282,19 @@ impl Game {
             last_saved: None,
             last_scene_sig: None,
             no_sprites: std::env::var("BMSNT_NOSPRITES").is_ok(),
-            screen_items,
+            offscreen: matches!(target, RendererTarget::Offscreen),
+            pinned_img: u32::MAX,
             text_scratch: Vec::new(),
             scene_text: Vec::new(),
             ui_snap: Vec::new(),
-            ui_buffers: crate::testing::ui::UiBuffers::default(),
             ui_status: String::new(),
             recreate_deferred: false,
+            layout,
             window,
         })
     }
 
-    unsafe fn run(mut self) -> Result<()> {
+    pub unsafe fn run(mut self) -> Result<()> {
         // the diagnostic triggers are read once: `env::var` allocates a `String`
         // and walks the process environment, and the frame loop runs thousands
         // of times a second for values that only a restart can change
@@ -257,11 +304,54 @@ impl Game {
         let shot_at: Option<u64> = std::env::var("BMSNT_SHOT_SECS")
             .ok()
             .and_then(|s| s.parse().ok());
+        // BMSNT_FLIP_AT=<secs>: recreate the swapchain once at that time. This
+        // is the reproducible form of an Alt+Tab (present -> OUT_OF_DATE), and
+        // it measures the recreation the same way every run.
+        let flip_at: Option<u64> = std::env::var("BMSNT_FLIP_AT")
+            .ok()
+            .and_then(|s| s.parse().ok());
         let auto_exit_ms: Option<u64> = std::env::var("BLACK_SCREEN_SECS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .map(|s| s * 1000);
-        let start_ticks = sdl3_sys::everything::SDL_GetTicks();
+        let start_ticks = crate::platform::ticks_ms();
+        // One full frame before the statistics start. Pipeline compilation and
+        // the first submission otherwise land in the first measured window and
+        // every one of its frames looks like a GPU stall.
+        // The warm-up is an out-of-loop frame: it must follow the same
+        // semaphore ownership rules as the loop. It is here only to compile the
+        // pipelines, so it submits without the swapchain at all — no acquire,
+        // no image-available semaphore to wait on, no done semaphore to signal.
+        // Going through `submit` here waits a semaphore nothing signals and the
+        // loop's next acquire re-signals it while that wait is outstanding.
+        // take the exclusive mode once: from here a focus change is a
+        // release/acquire pair, not a display mode set
+        if let Err(e) = self.set_exclusive(true) {
+            crate::elog!("exclusive: initial acquire failed, staying on the default path: {e:#}");
+        }
+        let warm_up = Instant::now();
+        {
+            let img = 0usize;
+            self.renderer.mark_dirty(img);
+            self.renderer.write_image_verts(img)?;
+            self.sprites.upload_region(img)?;
+            self.sprites.set_time(img, 0.0);
+            self.renderer
+                .record_frame(self.ctx.device(), img, Some(&self.sprites))?;
+            let submit = vk::SubmitInfo {
+                command_buffer_count: 1,
+                p_command_buffers: self.renderer.command_buffer(img),
+                ..Default::default()
+            };
+            self.ctx.device().queue_submit(
+                self.ctx.queue,
+                &[submit],
+                self.renderer.image_fence(img),
+            )?;
+            self.renderer.ensure_image_idle(self.ctx.device(), img)?;
+        }
+        crate::elog!("warm-up frame: {} us", warm_up.elapsed().as_micros());
+        crate::logging::flush_log();
         // a frame-path failure does not skip teardown: it is carried out of the
         // loop, every resource is released in order, and then it is returned
         let mut running = true;
@@ -272,6 +362,7 @@ impl Game {
         let mut update_acc = 0.0f64;
         let mut shot_done = false;
         let mut seeked_once = false;
+        let mut flipped = false;
 
         // One exit path: a frame-path failure is carried out of the loop, so
         // teardown always runs, and only then returned to the caller.
@@ -297,9 +388,9 @@ impl Game {
             }
             // TEMP: seek like a bar click at N seconds
             if let Some(at) = seek_at {
-                if !seeked_once && sdl3_sys::everything::SDL_GetTicks() - start_ticks >= at * 1000 {
+                if !seeked_once && crate::platform::ticks_ms() - start_ticks >= at * 1000 {
                     seeked_once = true;
-                    if let Some(i) = self.ui.selected_test {
+                    if let Some(i) = self.selected {
                         self.screens[i].seek_for_test();
                         crate::elog!("TEMP: seek fired at t={at}s");
                     }
@@ -308,7 +399,9 @@ impl Game {
             // the active scene advances before any render decision is taken:
             // a minimized window must not take its audio down with it
             if let Some(i) = self.active_scene() {
+                let t_tick = Instant::now();
                 self.screens[i].tick(&self.input);
+                self.stats.max_tick = self.stats.max_tick.max(t_tick.elapsed().as_nanos());
             }
 
             // minimized: the drawable is 0x0 — skip the whole frame and wait
@@ -319,6 +412,7 @@ impl Game {
             }
 
             // update stage: fixed 120 Hz step, free-running render
+            let t_upd = Instant::now();
             let now_inst = Instant::now();
             update_acc += (now_inst - last).as_secs_f64();
             last = now_inst;
@@ -328,6 +422,7 @@ impl Game {
                 }
                 update_acc -= FIXED_DT;
             }
+            self.stats.max_update = self.stats.max_update.max(t_upd.elapsed().as_nanos());
 
             let slot = self.frames.slot();
             let t0 = Instant::now();
@@ -367,7 +462,7 @@ impl Game {
                     },
                 }
             }
-            self.stats.t_wait += t0.elapsed().as_nanos();
+            self.stats.stage(Stage::Wait, t0.elapsed().as_nanos());
             if fence_lost {
                 crate::elog!("frame fence: device lost \u{2014} full rebuild");
                 frame_try!(self.full_rebuild());
@@ -379,20 +474,27 @@ impl Game {
                 continue 'main;
             }
             // --- acquire ---
-            let img_idx = match frame_try!(self.acquire(slot)) {
-                Acquired::Image(idx) => idx,
-                Acquired::RecreateSwapchain => {
-                    if let Err(e) = self.recreate() {
-                        crate::elog!("swapchain recreation failed: {e:#} — full rebuild");
-                        frame_try!(self.full_rebuild());
+            let img_idx = if self.offscreen && self.pinned_img != u32::MAX {
+                self.pinned_img
+            } else {
+                match frame_try!(self.acquire(slot)) {
+                    Acquired::Image(idx) => idx,
+                    Acquired::RecreateSwapchain => {
+                        if let Err(e) = self.recreate() {
+                            crate::elog!("swapchain recreation failed: {e:#} — full rebuild");
+                            frame_try!(self.full_rebuild());
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Acquired::RebuildDevice => {
-                    frame_try!(self.full_rebuild());
-                    continue 'main;
+                    Acquired::RebuildDevice => {
+                        frame_try!(self.full_rebuild());
+                        continue 'main;
+                    }
                 }
             };
+            if self.offscreen {
+                self.pinned_img = img_idx;
+            }
             {
                 self.slot_last_img[slot] = Some(img_idx as usize);
                 // per-image guard: with slots < images the same image can be
@@ -424,7 +526,7 @@ impl Game {
                             }
                         }
                     }
-                    self.stats.t_wait += t1.elapsed().as_nanos();
+                    self.stats.stage(Stage::Wait, t1.elapsed().as_nanos());
                     if img_lost {
                         crate::elog!("image fence: device lost \u{2014} full rebuild");
                         frame_try!(self.full_rebuild());
@@ -438,15 +540,33 @@ impl Game {
                     self.img_pending[img] = false;
                 }
             }
+            // per-image arrays must follow the CURRENT swapchain: a frame that
+            // continues with an image index from a chain that was just rebuilt
+            // panics on the next per-image access, and that is exactly the
+            // class this line catches first
+            debug_assert_eq!(
+                self.img_rev.len(),
+                self.swapchain.image_count(),
+                "per-image arrays are stale: recreate() did not resize them"
+            );
+            debug_assert_eq!(
+                self.img_pending.len(),
+                self.swapchain.image_count(),
+                "per-image pending flags are stale: recreate() did not resize them"
+            );
+
             // --- draw: UI + the running test scene (skipped when idle and
             // nothing changed: sprite/text data and CBs stay valid) ---
             let (w, h) = self.framebuffer_size();
-            let s = (w / DESIGN_W).min(h / DESIGN_H);
+            let s = (w / self.layout.design_w).min(h / self.layout.design_h);
             let (mx, my) = (self.input.mouse_pos().0 / s, self.input.mouse_pos().1 / s);
 
             // one layout per frame: clicks and drawing share it
-            let layout = Layout::new();
-            self.clicks(&layout, mx, my);
+            self.clicks(mx, my);
+
+            // rows and hover are built once per frame: the UI signature needs
+            // them to know whether the cursor actually changed the picture
+            let hover = self.ui.hover(mx, my);
 
             // active scene (None = idle): computed AFTER clicks, a click may
             // clear the selection and stop the scene
@@ -457,29 +577,30 @@ impl Game {
             // saved even when idle — "last open" means selected, running or
             // not.
             let saved = self
-                .ui
-                .selected_test
+                .selected
                 .filter(|&i| i < self.screens.len())
-                .map(|i| (i, self.ui.running));
+                .map(|i| (i, self.playing));
             if saved != self.last_saved {
                 self.last_saved = saved;
                 let state = match self.last_saved {
                     Some((i, run)) => format!("{} {}", i, run as u8),
                     None => String::new(),
                 };
-                let _ = std::fs::write(state_path(), state);
+                // off the frame thread: a synchronous write costs milliseconds
+                // with a real-time scanner watching the directory, and that is
+                // exactly the kind of hitch this loop must not have
+                std::thread::spawn(move || {
+                    let _ = std::fs::write(state_path(), state);
+                });
             }
             let scene_running = scene_idx.is_some();
 
             let sig: UiSig = (
-                self.input.mouse_pos().0.to_bits(),
-                self.input.mouse_pos().1.to_bits(),
+                hover,
                 shown_fps,
                 fps_ms.to_bits(),
                 flip_lost,
-                self.ui.expanded_folders.len(),
-                self.ui.selected_test,
-                self.ui.running,
+                self.ui.sig(),
                 w.to_bits(),
                 h.to_bits(),
             );
@@ -502,26 +623,21 @@ impl Game {
                     .map(|i| self.screens[i].full_area())
                     .unwrap_or(false);
                 let has_actions = self
-                    .ui
-                    .selected_test
+                    .selected
                     .map(|i| i < self.screens.len() && !self.screens[i].auto_start())
                     .unwrap_or(false);
                 self.sprites.begin();
-                ui::draw(
+                self.ui.draw(
                     &mut self.sprites,
                     &mut self.ui_buffers,
-                    &layout,
-                    &self.ui,
-                    &self.screen_items,
-                    mx,
-                    my,
+                    hover,
                     (w, h),
                     status,
                     scene_running,
                     scene_full,
                     has_actions,
                 );
-                self.stats.t_ui += t_ui0.elapsed().as_nanos();
+                self.stats.stage(Stage::Ui, t_ui0.elapsed().as_nanos());
 
                 if self.ui_buffers.verts.len() > MAX_VERTS {
                     fatal = Some(anyhow!(
@@ -532,7 +648,7 @@ impl Game {
                 }
 
                 // the static UI layer (instances pushed so far share the
-                // full-frame scissor section created by ui::draw)
+                // full-frame scissor section created by `UiLayer::draw`)
                 self.ui_snap.clear();
                 self.ui_snap.extend_from_slice(self.sprites.instances());
 
@@ -541,10 +657,12 @@ impl Game {
                 // write_image_verts/upload_region after each image's fence
                 // signals — never while its CB may still be in flight
                 self.renderer.upload_verts(&self.ui_buffers.verts);
-                for i in 0..self.swapchain.image_count() {
-                    self.renderer.mark_dirty(i);
-                }
-                self.stats.t_rec += t0.elapsed().as_nanos();
+                // the new picture is a new revision, not a dirty flag on every
+                // image: marking images dirty without moving the revision made
+                // the CB redraw with counters whose vertex data was never
+                // uploaded (torn UI, dead buttons)
+                self.content_rev = self.content_rev.wrapping_add(1);
+                self.stats.stage(Stage::Rec, t0.elapsed().as_nanos());
             }
 
             if scene_running {
@@ -576,13 +694,15 @@ impl Game {
                         // rest stay inside the scissored 16:9 game view
                         let view = if full_area {
                             Rect::new(
-                                SIDEBAR_W + ACTIONS_W,
-                                TOP_BAR_H,
-                                DESIGN_W - SIDEBAR_W - ACTIONS_W,
-                                DESIGN_H - TOP_BAR_H,
+                                self.layout.sidebar_w + self.layout.actions_w,
+                                self.layout.top_bar_h,
+                                self.layout.design_w
+                                    - self.layout.sidebar_w
+                                    - self.layout.actions_w,
+                                self.layout.design_h - self.layout.top_bar_h,
                             )
                         } else {
-                            layout.game
+                            self.layout.game_rect()
                         };
                         let mut scene_text = std::mem::take(&mut self.scene_text);
                         scene_text.clear();
@@ -598,7 +718,7 @@ impl Game {
                             &self.input,
                             &mut scene_text,
                         ));
-                        self.stats.t_scene += t_sc0.elapsed().as_nanos();
+                        self.stats.stage(Stage::Scene, t_sc0.elapsed().as_nanos());
                         // dynamic scene text joins the static UI text as one
                         // layer; uploaded per frame (write_image_verts below
                         // writes each image's region after its fence)
@@ -625,70 +745,82 @@ impl Game {
                 // every image's CB is re-recorded with it — only when the
                 // scene actually changed (else the cached CBs stay valid)
                 if ui_changed || scene_changed {
-                    for i in 0..self.swapchain.image_count() {
-                        self.renderer.mark_dirty(i);
-                    }
+                    self.content_rev = self.content_rev.wrapping_add(1);
                 }
             }
 
             // --- record (only images whose CB is stale) ---
             let img_idx_u = img_idx as usize;
-            // the image fence MUST be waited on before any write to this
-            // image's mapped regions: the image owns its command buffer, so
-            // its fence covers every submission that can read those regions
-            // (cached resubmits from other frame slots included). It also
-            // guarantees the CB is not pending for reset/record below.
-            match self
-                .renderer
-                .ensure_image_idle(self.ctx.device(), img_idx_u)
-            {
-                Ok(()) => {}
-                Err(FrameError::DeviceLost) => {
-                    crate::elog!("image fence: device lost \u{2014} full rebuild");
-                    frame_try!(self.full_rebuild());
-                    continue 'main;
-                }
-                Err(e) => {
-                    fatal = Some(e.into());
-                    break 'main;
-                }
+            if self.img_rev.len() != self.swapchain.image_count() {
+                self.img_rev.clear();
+                self.img_rev.resize(self.swapchain.image_count(), 0);
             }
-
-            // upload the image's last CB-execution GPU timestamps to Tracy
-            // (feature "profiling") — EVERY frame, cached resubmits included,
-            // so static scenes keep a complete GPU track; the fence is
-            // already waited, the CB is not executing and not yet resubmitted
-            self.renderer.gpu_flush(self.ctx.device(), img_idx_u);
-            // drive GPU-animated sprites: write the frame time into this
-            // image's uniform region (16 B); animated scenes need no instance
-            // re-upload and no CB re-record, the cached CB picks this up
-            self.sprites
-                .set_time(img_idx_u, self.t_start.elapsed().as_secs_f32());
-            // write the mapped regions ONLY when this image's CB is stale:
-            // a cached CB resubmits reads of the same region content —
-            // overwriting it with newer (smaller/different) instance data
-            // while the CB still draws the old set shows as striped garbage
-            // on the live swapchain (a screenshot is clean because it waits
-            // for device idle before the copy)
-            if self.renderer.is_dirty(img_idx_u) {
-                frame_try!(self.renderer.write_image_verts(img_idx_u));
-                frame_try!(self.sprites.upload_region(img_idx_u));
+            // this image is stale until it holds the current revision
+            let stale = self.img_rev.get(img_idx_u).copied() != Some(self.content_rev);
+            if stale {
+                self.renderer.mark_dirty(img_idx_u);
             }
-            let sprites_ref = if self.no_sprites {
-                None
-            } else {
-                Some(&self.sprites)
-            };
-            if self.renderer.is_dirty(img_idx_u) {
+            let dirty = self.renderer.is_dirty(img_idx_u);
+            // the image already holds this frame's picture: no upload, no
+            // record, no submission, no fence wait — just present it again.
+            // Guarded by this image's own fence so a flip can never show a
+            // frame whose submission is still in flight.
+            // a scene that animates on the GPU keeps the cached CB running
+            // every frame; only a still picture may skip the submission
+            let animated = scene_idx
+                .map(|i| self.screens[i].animates())
+                .unwrap_or(false);
+            // no present exists in the offscreen target: the present-only path
+            // would draw nothing at all
+            let idle_ready = !self.offscreen
+                && !animated
+                && !dirty
+                && !self.renderer.shot_pending()
+                && matches!(
+                    self.ctx
+                        .device()
+                        .get_fence_status(self.renderer.image_fence(img_idx_u)),
+                    Ok(true)
+                );
+            if idle_ready {
+                // this path is for a still picture only: a present executes no
+                // command buffer, so a scene that animates on the GPU reaches
+                // the same content through a cached-CB submit below instead
                 let t0 = Instant::now();
-                let recorded =
-                    self.renderer
-                        .record_frame(self.ctx.device(), img_idx_u, sprites_ref);
-                self.stats.t_rec += t0.elapsed().as_nanos();
-                match recorded {
+                let r = self
+                    .swapchain
+                    .present_without_wait(self.ctx.queue, img_idx as u32);
+                self.stats.stage(Stage::Present, t0.elapsed().as_nanos());
+                match r {
+                    Ok(()) => {}
+                    Err(vk::Result::SUBOPTIMAL_KHR) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                        if let Err(e) = self.recreate() {
+                            crate::elog!("swapchain recreation failed: {e:#}");
+                            frame_try!(self.full_rebuild());
+                        }
+                    }
+                    Err(vk::Result::ERROR_DEVICE_LOST) => {
+                        crate::elog!("present: device lost — full rebuild");
+                        frame_try!(self.full_rebuild());
+                    }
+                    Err(e) => {
+                        fatal = Some(anyhow!("present: {e:?}"));
+                        break 'main;
+                    }
+                }
+            } else {
+                // the image fence MUST be waited on before any write to this
+                // image's mapped regions: the image owns its command buffer, so
+                // its fence covers every submission that can read those regions
+                // (cached resubmits from other frame slots included). It also
+                // guarantees the CB is not pending for reset/record below.
+                match self
+                    .renderer
+                    .ensure_image_idle(self.ctx.device(), img_idx_u)
+                {
                     Ok(()) => {}
                     Err(FrameError::DeviceLost) => {
-                        crate::elog!("record: device lost \u{2014} full rebuild");
+                        crate::elog!("image fence: device lost \u{2014} full rebuild");
                         frame_try!(self.full_rebuild());
                         continue 'main;
                     }
@@ -697,53 +829,106 @@ impl Game {
                         break 'main;
                     }
                 }
-            }
-            let done_sem = self.swapchain.done_sem(img_idx_u);
-            match frame_try!(self.submit(slot, done_sem, img_idx_u)) {
-                AfterSubmit::None => {}
-                AfterSubmit::RecreateSwapchain => {
-                    if let Err(e) = self.recreate() {
-                        crate::elog!("swapchain recreation failed: {e:#} — full rebuild");
-                        frame_try!(self.full_rebuild());
-                    }
-                    continue;
-                }
-                AfterSubmit::RebuildDevice => {
-                    frame_try!(self.full_rebuild());
-                    continue 'main;
-                }
-            }
 
-            // screenshot requested this frame: fence already guarantees the copy
-            // finished only after submit; wait for it and write the file
-            if self.renderer.shot_ready() {
-                // same policy as every other frame-path call: a lost device
-                // goes to the rebuild, not to a fatal exit
-                if let Err(e) = self.ctx.device().device_wait_idle() {
-                    if e == vk::Result::ERROR_DEVICE_LOST {
-                        crate::elog!("screenshot wait: device lost — full rebuild");
+                // upload the image's last CB-execution GPU timestamps to Tracy
+                // (feature "profiling") — EVERY frame, cached resubmits included,
+                // so static scenes keep a complete GPU track; the fence is
+                // already waited, the CB is not executing and not yet resubmitted
+                self.renderer.gpu_flush(self.ctx.device(), img_idx_u);
+                // drive GPU-animated sprites: write the frame time into this
+                // image's uniform region (16 B); animated scenes need no instance
+                // re-upload and no CB re-record, the cached CB picks this up
+                self.sprites
+                    .set_time(img_idx_u, self.t_start.elapsed().as_secs_f32());
+                // write the mapped regions ONLY when this image's CB is stale:
+                // a cached CB resubmits reads of the same region content —
+                // overwriting it with newer (smaller/different) instance data
+                // while the CB still draws the old set shows as striped garbage
+                // on the live swapchain (a screenshot is clean because it waits
+                // for device idle before the copy)
+                // one content change costs one re-record, on the image that is
+                // acquired, not image_count of them at once
+                if dirty {
+                    // the regions are written exactly when the CB is recorded,
+                    // so the two can never describe different frames
+                    frame_try!(self.renderer.write_image_verts(img_idx_u));
+                    frame_try!(self.sprites.upload_region(img_idx_u));
+                }
+                let sprites_ref = if self.no_sprites {
+                    None
+                } else {
+                    Some(&self.sprites)
+                };
+                if self.renderer.is_dirty(img_idx_u) {
+                    let t0 = Instant::now();
+                    let recorded =
+                        self.renderer
+                            .record_frame(self.ctx.device(), img_idx_u, sprites_ref);
+                    self.stats.stage(Stage::Rec, t0.elapsed().as_nanos());
+                    match recorded {
+                        Ok(()) => {}
+                        Err(FrameError::DeviceLost) => {
+                            crate::elog!("record: device lost \u{2014} full rebuild");
+                            frame_try!(self.full_rebuild());
+                            continue 'main;
+                        }
+                        Err(e) => {
+                            fatal = Some(e.into());
+                            break 'main;
+                        }
+                    }
+                }
+                let done_sem = self.swapchain.done_sem(img_idx_u);
+                match frame_try!(self.submit(slot, done_sem, img_idx_u)) {
+                    AfterSubmit::None => {
+                        if let Some(rev) = self.img_rev.get_mut(img_idx_u) {
+                            *rev = self.content_rev;
+                        }
+                    }
+                    AfterSubmit::RecreateSwapchain => {
+                        if let Err(e) = self.recreate() {
+                            crate::elog!("swapchain recreation failed: {e:#} — full rebuild");
+                            frame_try!(self.full_rebuild());
+                        }
+                        continue;
+                    }
+                    AfterSubmit::RebuildDevice => {
                         frame_try!(self.full_rebuild());
                         continue 'main;
                     }
-                    crate::elog!("screenshot wait failed: {e:?}");
-                    fatal = Some(anyhow!("wait shot: {e:?}"));
-                    break;
                 }
-                let path = frame_try!(screenshot_path());
-                let path_str = path.to_string_lossy().into_owned();
-                frame_try!(self.renderer.write_png(&path_str));
-                crate::elog!("screenshot saved: {}", path.display());
+            }
+
+            // Screenshot: the blit was recorded into the current command buffer
+            // and the per-image fence this frame already waited, so the image is
+            // idle and its bytes can be taken with one memcpy. Encoding and the
+            // file write go to the scheduler: at 6 000 fps even 1 ms here is six
+            // frames of budget.
+            if self.renderer.shot_ready() {
+                if let Some((buf, w, h)) = self.renderer.take_shot() {
+                    let path = frame_try!(screenshot_path());
+                    let path = path.to_string_lossy().into_owned();
+                    self.scheduler.post_or_run(Box::new(move || {
+                        match Renderer::write_png(&buf, w, h, &path) {
+                            Ok(()) => crate::elog!("screenshot saved: {path}"),
+                            Err(e) => crate::elog!("screenshot failed: {e:?}"),
+                        }
+                    }));
+                }
             }
 
             self.frames.advance();
             self.stats.end_frame();
 
             // --- stats every STATS_WINDOW_MS (after warmup) ---
-            let now = sdl3_sys::everything::SDL_GetTicks();
+            let now = crate::platform::ticks_ms();
             if now - self.stats.window_start >= STATS_WINDOW_MS {
                 if now - start_ticks >= WARMUP_MS {
                     let window_ms = now - self.stats.window_start;
+                    let log0 = Instant::now();
+                    self.stats.inline_jobs = self.scheduler.inline_count();
                     let (fps, ms) = self.stats.report(window_ms);
+                    self.stats.max_log = self.stats.max_log.max(log0.elapsed().as_nanos());
                     self.stats.window_start = now;
                     shown_fps = fps;
                     fps_ms = ms;
@@ -768,6 +953,41 @@ impl Game {
                 }
             }
 
+            // diagnostics: one focus change at N seconds (BMSNT_FLIP_AT). With
+            // VK_EXT_full_screen_exclusive this is release + acquire and the
+            // swapchain survives; without it the old path rebuilds the chain.
+            if let Some(at) = flip_at {
+                if !flipped && now - start_ticks >= at * 1000 {
+                    flipped = true;
+                    let t0 = Instant::now();
+                    let cycled = if self.ctx.full_screen_exclusive().is_some() {
+                        self.set_exclusive(false)
+                            .and_then(|()| self.set_exclusive(true))
+                    } else {
+                        Err(anyhow!("no VK_EXT_full_screen_exclusive"))
+                    };
+                    match cycled {
+                        Ok(()) => crate::elog!(
+                            "flip: exclusive released and re-acquired in {} us",
+                            t0.elapsed().as_micros()
+                        ),
+                        Err(e) => {
+                            crate::elog!("flip: {e:#} — falling back to a swapchain rebuild");
+                            match self.recreate() {
+                                Ok(()) => {
+                                    crate::elog!(
+                                        "flip: swapchain recreated in {} us",
+                                        t0.elapsed().as_micros()
+                                    );
+                                    continue 'main;
+                                }
+                                Err(e) => crate::elog!("flip: recreate failed: {e:#}"),
+                            }
+                        }
+                    }
+                }
+            }
+
             // diagnostics: auto-screenshot at N seconds (BMSNT_SHOT_SECS)
             if let Some(ms) = shot_at {
                 if !shot_done && now - start_ticks >= ms * 1000 {
@@ -789,8 +1009,8 @@ impl Game {
 
         // --- teardown ---
         // final sync of the persisted state (same data as the per-change save)
-        let state = match self.ui.selected_test.filter(|&i| i < self.screens.len()) {
-            Some(i) => format!("{} {}", i, self.ui.running as u8),
+        let state = match self.selected.filter(|&i| i < self.screens.len()) {
+            Some(i) => format!("{} {}", i, self.playing as u8),
             None => String::new(),
         };
         let _ = std::fs::write(state_path(), state);
@@ -829,12 +1049,53 @@ impl Game {
 
     /// Drain the event queue once per frame. Returns false when the app
     /// should quit.
-    fn poll_input(&mut self) -> Result<bool> {
+    /// Take or give back the exclusive fullscreen mode. A focus change costs
+    /// this pair instead of a swapchain rebuild (8 ms and a display mode set).
+    unsafe fn set_exclusive(&mut self, want: bool) -> Result<()> {
+        if self.ctx.full_screen_exclusive().is_none() {
+            return Err(anyhow!("VK_EXT_full_screen_exclusive is not available"));
+        }
+        let t0 = Instant::now();
+        let result = if want {
+            self.swapchain.acquire_exclusive(&self.ctx)
+        } else {
+            self.swapchain.release_exclusive(&self.ctx)
+        };
+        match result {
+            Ok(()) => crate::elog!(
+                "exclusive: {} in {} us",
+                if want { "acquired" } else { "released" },
+                t0.elapsed().as_micros()
+            ),
+            Err(e) => {
+                crate::elog!(
+                    "exclusive: {} failed: {e:#}",
+                    if want { "acquire" } else { "release" }
+                );
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn poll_input(&mut self) -> Result<bool> {
         #[cfg(feature = "profiling")]
         let _zone = tracy_client::span!("sdl-poll");
         let t_ev0 = Instant::now();
         let ev = self.input.poll();
-        self.stats.t_events += t_ev0.elapsed().as_nanos();
+        self.stats.stage(Stage::Events, t_ev0.elapsed().as_nanos());
+        // the exclusive mode follows focus: give it back on the way out and take
+        // it again on the way in, so the swapchain never has to be rebuilt
+        if ev.focus_lost {
+            if let Err(e) = self.set_exclusive(false) {
+                crate::elog!("focus lost: release failed: {e:#}");
+            }
+        }
+        if ev.focus_gained {
+            if let Err(e) = self.set_exclusive(true) {
+                crate::elog!("focus gained: acquire failed: {e:#}");
+            }
+        }
         Ok(!(ev.quit || self.input.pressed(self.act_quit)))
     }
 
@@ -853,7 +1114,7 @@ impl Game {
             let t0 = Instant::now();
             match self.swapchain.acquire(self.ctx.device(), img_sem)? {
                 Acquire::Image(idx) => {
-                    self.stats.t_acq += t0.elapsed().as_nanos();
+                    self.stats.stage(Stage::Acq, t0.elapsed().as_nanos());
                     return Ok(Acquired::Image(idx));
                 }
                 Acquire::NotReady => {
@@ -867,11 +1128,11 @@ impl Game {
                     }
                 }
                 Acquire::OutOfDate => {
-                    self.stats.t_acq += t0.elapsed().as_nanos();
+                    self.stats.stage(Stage::Acq, t0.elapsed().as_nanos());
                     return Ok(Acquired::RecreateSwapchain);
                 }
                 Acquire::DeviceLost => {
-                    self.stats.t_acq += t0.elapsed().as_nanos();
+                    self.stats.stage(Stage::Acq, t0.elapsed().as_nanos());
                     crate::elog!("acquire: device lost (fullscreen switch) — full rebuild");
                     return Ok(Acquired::RebuildDevice);
                 }
@@ -882,66 +1143,51 @@ impl Game {
     /// The scene currently active: selected, and either started with RUN or
     /// auto-started on selection.
     fn active_scene(&self) -> Option<usize> {
-        self.ui.selected_test.filter(|&i| {
-            i < self.screens.len() && (self.ui.running || self.screens[i].auto_start())
-        })
+        self.selected
+            .filter(|&i| i < self.screens.len() && (self.playing || self.screens[i].auto_start()))
     }
 
     /// Click handling: buttons, test rows; empty space clears the selection
     /// and stops the scene.
-    fn clicks(&mut self, layout: &Layout, mx: f32, my: f32) {
+    fn clicks(&mut self, mx: f32, my: f32) {
         if !self.input.mouse_pressed(1) {
             return;
         }
-        let has_actions = self
-            .ui
-            .selected_test
-            .map(|i| i < self.screens.len() && !self.screens[i].auto_start())
-            .unwrap_or(false);
-        let mut handled = false;
-        if layout.shot_btn.hit(mx, my) {
-            self.renderer.request_screenshot();
-            handled = true;
-        } else {
-            for row in ui::list_rows(&self.screen_items, &self.ui.expanded_folders) {
-                if let Some(folder) = row.folder {
-                    if row.rect.hit(mx, my) {
-                        self.ui.toggle_folder(folder);
-                        handled = true;
-                        break;
-                    }
-                } else if row.rect.hit(mx, my) {
-                    self.select(row.test);
-                    handled = true;
-                    break;
+        if let Some(hit) = self.ui.hit_test(mx, my) {
+            if hit.screenshot {
+                self.renderer.request_screenshot();
+            }
+            if let Some(action) = hit.transport {
+                if let Some(i) = self.selected.filter(|&i| i < self.screens.len()) {
+                    self.screens[i].transport(action);
                 }
+                let running = matches!(
+                    action,
+                    crate::dev::TransportAction::Play | crate::dev::TransportAction::Restart
+                );
+                self.playing = running;
+                self.ui.set_running(running);
             }
-        }
-        if self.ui.selected_test.is_some() && has_actions {
-            if layout.run_btn.hit(mx, my) {
-                self.ui.running = true;
-                handled = true;
-            } else if layout.stop_btn.hit(mx, my) {
-                self.ui.running = false;
-                handled = true;
+            if let Some(next) = hit.scene {
+                self.select(Some(next));
             }
+            return;
         }
-        // clicks inside the active scene's area never clear the selection;
-        // full-area scenes occupy the whole right side, not just the 16:9 view
-        let clear_area = match self
-            .ui
-            .selected_test
+        // empty space: the full-area extent stays inert (the game view itself
+        // is reported by the UI as a hit with no action)
+        let full = match self
+            .selected
             .filter(|&i| i < self.screens.len() && self.screens[i].full_area())
         {
             Some(_) => Rect::new(
-                SIDEBAR_W + ACTIONS_W,
-                TOP_BAR_H,
-                DESIGN_W - SIDEBAR_W - ACTIONS_W,
-                DESIGN_H - TOP_BAR_H,
+                self.layout.sidebar_w + self.layout.actions_w,
+                self.layout.top_bar_h,
+                self.layout.design_w - self.layout.sidebar_w - self.layout.actions_w,
+                self.layout.design_h - self.layout.top_bar_h,
             ),
-            None => Rect::new(layout.game.x, layout.game.y, layout.game.w, layout.game.h),
+            None => self.layout.game_rect(),
         };
-        if !handled && !clear_area.hit(mx, my) {
+        if !full.hit(mx, my) {
             self.select(None);
         }
     }
@@ -949,19 +1195,24 @@ impl Game {
     /// Change the selected scene, telling the old one it is being left. A scene
     /// that owns audio cuts it here: its next draw may never run.
     fn select(&mut self, next: Option<usize>) {
-        if self.ui.selected_test == next {
+        if self.selected == next {
             return;
         }
-        if let Some(i) = self.ui.selected_test.filter(|&i| i < self.screens.len()) {
+        if let Some(i) = self.selected.filter(|&i| i < self.screens.len()) {
             self.screens[i].deactivate();
         }
-        self.ui.selected_test = next;
+        self.selected = next;
         if let Some(i) = next.filter(|&i| i < self.screens.len()) {
             self.screens[i].activate();
         }
         if next.is_none() {
-            self.ui.running = false;
+            self.playing = false;
         }
+        self.ui.select(next);
+        self.ui.set_running(self.playing);
+        // the window that carries a scene activation measures chart load, not
+        // frames: it is dropped instead of being reported as a stall
+        self.stats.discard_window(crate::platform::ticks_ms());
     }
 
     /// Submit the frame; device-lost on submit is recovered like a fullscreen
@@ -993,10 +1244,21 @@ impl Game {
             Err(e) => return Err(anyhow!("reset img fence: {e:?}")),
         }
         let t0 = Instant::now();
+        // offscreen: nothing signals the acquire semaphore, so waiting on it
+        // would hang on the first frame
+        let (wait_count, wait_sems, wait_stage) = if self.offscreen {
+            (0, std::ptr::null(), std::ptr::null())
+        } else {
+            (
+                1,
+                self.frames.image_semaphore_ref(slot) as *const _,
+                &vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT as *const _,
+            )
+        };
         let submit = vk::SubmitInfo {
-            wait_semaphore_count: 1,
-            p_wait_semaphores: self.frames.image_semaphore_ref(slot),
-            p_wait_dst_stage_mask: &vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            wait_semaphore_count: wait_count,
+            p_wait_semaphores: wait_sems,
+            p_wait_dst_stage_mask: wait_stage,
             command_buffer_count: 1,
             p_command_buffers: self.renderer.command_buffer(img_idx_u),
             signal_semaphore_count: 1,
@@ -1026,15 +1288,27 @@ impl Game {
             return Ok(AfterSubmit::RebuildDevice);
         }
         result.context("queue submit")?;
-        self.stats.t_submit += t0.elapsed().as_nanos();
+        self.stats.stage(Stage::Submit, t0.elapsed().as_nanos());
 
+        if self.offscreen {
+            // nothing to show: the frame ends at the submission
+            return Ok(AfterSubmit::None);
+        }
         // --- present ---
         let img_idx = img_idx_u as u32;
         #[cfg(feature = "profiling")]
         let _zone = tracy_client::span!("vk-present");
+        let cpu0 = if PRESENT_CPU_PROBE {
+            thread_cpu_100ns()
+        } else {
+            0
+        };
         let t0 = Instant::now();
         let present_result = self.swapchain.present(self.ctx.queue, img_idx, done_sem);
-        self.stats.t_present += t0.elapsed().as_nanos();
+        self.stats.stage(Stage::Present, t0.elapsed().as_nanos());
+        if PRESENT_CPU_PROBE {
+            self.stats.t_present_cpu += (thread_cpu_100ns().saturating_sub(cpu0) as u128) * 100;
+        }
         match present_result {
             Ok(()) => Ok(AfterSubmit::None),
             // presented, but the surface no longer matches the swapchain
@@ -1080,9 +1354,11 @@ impl Game {
             Ok(Some(_)) => {}
         }
         self.recreate_deferred = false;
+        let t_idle = Instant::now();
         if self.ctx.device().device_wait_idle().is_err() {
             return self.full_rebuild();
         }
+        let idle_us = t_idle.elapsed().as_micros();
         // same gate as teardown: swapchain objects may only go once the device
         // is confirmed idle or lost
         crate::elog!("rebuild: idle");
@@ -1092,26 +1368,42 @@ impl Game {
         for s in self.slot_last_img.iter_mut() {
             *s = None;
         }
+        let t_destroy = Instant::now();
         self.renderer.destroy_swapchain_objects(self.ctx.device());
-        crate::elog!("rebuild: swapchain");
+        let destroy_us = t_destroy.elapsed().as_micros();
+        let t_create = Instant::now();
+        // The old chain is destroyed BEFORE the new one is created: passing it
+        // as `oldSwapchain` instead measured 63-72 ms per recreation against
+        // 8.1 ms here (2026-12-16, BMSNT_FLIP_AT), because in exclusive
+        // fullscreen the driver rebuilds the display mode instead of reusing
+        // anything, and creating while the old one is alive fails outright
+        // with ERROR_NATIVE_WINDOW_IN_USE_KHR. The lever for a genuinely free
+        // Alt+Tab is VK_EXT_full_screen_exclusive (release/acquire), not this.
         self.swapchain.destroy(self.ctx.device());
-        // the old swapchain is gone: leave an inert value behind, so a failed
-        // creation below cannot leave a destroyed handle in the field for the
-        // later teardown to destroy a second time
+        // leave an inert value behind so a failed creation below cannot leave a
+        // destroyed handle in the field for the teardown to destroy twice
         self.swapchain = Swapchain::null();
-        let new_swapchain = Swapchain::new(&self.ctx)?;
+        let new_swapchain = Swapchain::new(&self.ctx, None)?;
         self.swapchain = new_swapchain;
+        let sc_us = t_create.elapsed().as_micros();
+        let t_views = Instant::now();
         // fresh image fences start unsignaled and no CB is in flight; size
         // must follow the NEW swapchain's image count, not the old one
         self.img_pending = vec![false; self.swapchain.image_count()];
         // capacity follows the ACTUAL returned image count; the device is
         // idle here, so the mapped buffers can be replaced safely
+        let t_regions = Instant::now();
         self.sprites
             .ensure_region_capacity(&self.ctx, self.swapchain.image_count())?;
         self.renderer
             .ensure_region_capacity(&self.ctx, self.swapchain.image_count())?;
+        let regions_us = t_regions.elapsed().as_micros();
         self.renderer
             .create_swapchain_objects(&self.ctx, &self.swapchain)?;
+        let views_us = t_views.elapsed().as_micros();
+        crate::elog!(
+            "recreate phases: idle {idle_us} destroy {destroy_us} swapchain {sc_us} views+cmds {views_us} regions {regions_us} us"
+        );
         crate::elog!(
             "swapchain recreated: {}x{}",
             self.swapchain.extent.width,
@@ -1178,7 +1470,7 @@ impl Game {
         let frames = FramesInFlight::new(device, fif)?;
         // the swapchain comes first: its colour format feeds the pipelines
         crate::elog!("rebuild_stack: swapchain");
-        let swapchain = match Swapchain::new(&self.ctx) {
+        let swapchain = match Swapchain::new(&self.ctx, None) {
             Ok(s) => s,
             Err(e) => {
                 frames.destroy(device);

@@ -1,10 +1,10 @@
 //! Test scene infrastructure (the `osu.Framework.Testing.TestScene` analog):
 //! the `TestCase` trait every test scene implements.
 
-use crate::graphics::primitives::Rect;
-use crate::graphics::sprites::SpriteBatcher;
-use crate::input::InputCore;
-use crate::text::Vertex;
+use bmsnt_framework::graphics::primitives::Rect;
+use bmsnt_framework::graphics::sprites::SpriteBatcher;
+use bmsnt_framework::input::InputCore;
+use bmsnt_framework::text::Vertex;
 
 /// One test case. The game view is scissored by the caller; everything drawn
 /// here renders only inside it.
@@ -44,6 +44,16 @@ pub trait TestCase {
     /// The scene draws over the whole area right of the panels (no 16:9
     /// game view, no caption).
     fn full_area(&self) -> bool {
+        false
+    }
+
+    /// The picture keeps moving even when nothing changes.
+    ///
+    /// A scene whose `sig()` is constant but whose picture changes on the GPU
+    /// (time in a uniform, scrolling, shader animation) MUST return `true`:
+    /// the browser skips the submission for a still scene, and a present alone
+    /// would show frozen frames forever.
+    fn animates(&self) -> bool {
         false
     }
 

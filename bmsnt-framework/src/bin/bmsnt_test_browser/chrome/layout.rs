@@ -2,9 +2,10 @@
 //! view, all in design space (the geometry part of `osu.Framework.Testing
 //! .Drawables`).
 
-use crate::graphics::primitives::Rect;
+use bmsnt_framework::dev::{Hover, ListRow};
+use bmsnt_framework::graphics::primitives::Rect;
 
-use crate::testing::design_palette::*;
+use crate::design_palette::*;
 
 /// One-frame layout of all UI rects (pure design space, no scaling here).
 pub struct Layout {
@@ -48,26 +49,6 @@ impl Layout {
     }
 }
 
-/// Folders of `items` in first-appearance order.
-pub fn folders(items: &[(&'static str, &'static str)]) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    for &(_, folder) in items {
-        if !out.contains(&folder) {
-            out.push(folder);
-        }
-    }
-    out
-}
-
-/// One display row of the sidebar: a folder group header or a test row.
-pub struct ListRow {
-    pub rect: Rect,
-    /// Some(label) — folder group header row (a collapse toggle); None — test row
-    pub folder: Option<&'static str>,
-    /// test index for test rows
-    pub test: Option<usize>,
-}
-
 /// Sidebar display rows: one group header per folder (first-appearance
 /// order), and — only for expanded folders — the test rows of that folder.
 /// `expanded` — the set of expanded folder labels.
@@ -84,6 +65,25 @@ pub fn list_rows(
 /// Same rows, written into caller-owned buffers: the frame path clears and
 /// refills them instead of allocating a new list per frame.
 #[hotpath::measure]
+/// Hover state for `rows`, computed from the same rects the draw pass uses so
+/// the two can never disagree.
+pub fn hover_of(
+    layout: &Layout,
+    rows: &[ListRow],
+    has_actions: bool,
+    selected: bool,
+    mx: f32,
+    my: f32,
+) -> Hover {
+    let buttons = selected && has_actions;
+    Hover {
+        row: rows.iter().position(|r| r.rect.hit(mx, my)),
+        shot: layout.shot_btn.hit(mx, my),
+        run: buttons && layout.run_btn.hit(mx, my),
+        stop: buttons && layout.stop_btn.hit(mx, my),
+    }
+}
+
 pub fn list_rows_into(
     rows: &mut Vec<ListRow>,
     seen: &mut Vec<&'static str>,

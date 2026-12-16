@@ -44,7 +44,9 @@ pub struct Renderer {
     /// fully completed — a CB must not be reset/re-recorded while still in
     /// flight (IMMEDIATE present does not throttle acquire)
     img_fences: Vec<vk::Fence>,
-    cb_dirty: Vec<bool>,
+    /// per-image revision and dirtiness: they change together or the CB draws
+    /// with data the image never received, so only `ImageState::sync` decides
+    img_state: Vec<ImageState>,
     viewport: vk::Viewport,
     scissor: vk::Rect2D,
     // in-app screenshots: host-visible buffer for the last presented image
@@ -63,6 +65,78 @@ pub struct Renderer {
 /// Unmap only real mappings: unlike the `vkDestroy*`/`vkFree*` commands,
 /// `vkUnmapMemory` does NOT accept `VK_NULL_HANDLE` (VUID-vkUnmapMemory-memory-parameter)
 /// — the driver dereferences it. Inert ("empty") structures hold null handles.
+/// One image's revision of the picture and whether its command buffer is stale.
+///
+/// **Not wired into the frame loop on purpose.** An A/B (`tools/ab_sync.sh`,
+/// same harness, binaries interleaved) measured +14.8% `present_avg` in the
+/// audio scene and `over_other` 3 against 2: the animated scene bumps the
+/// content revision every frame, and syncing on a revision change uploads the
+/// regions and re-records the command buffer even when only the animation clock
+/// moved. Wire it back only together with the rule *upload on a data change, not
+/// on a clock tick*, and re-run the A/B before believing it.
+///
+/// Both live in one type because they must move together: a dirty CB whose
+/// vertex data was never uploaded draws garbage, and that is what a pair of
+/// independent fields allowed.
+///
+/// An image starts at `NEVER`, never at revision 0: "no revision at all" is a
+/// state of its own, and starting at a number the caller may also use would let
+/// the first frame look up to date and skip its own recording.
+#[derive(Clone, Copy)]
+pub struct ImageState {
+    rev: u64,
+    dirty: bool,
+}
+
+impl ImageState {
+    /// The image has not been drawn since it was created.
+    pub const NEVER: u64 = u64::MAX;
+
+    pub fn new() -> Self {
+        Self {
+            rev: Self::NEVER,
+            dirty: true,
+        }
+    }
+
+    /// Re-created swapchain images hold nothing of the old one.
+    pub fn reset(&mut self) {
+        self.rev = Self::NEVER;
+        self.dirty = true;
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// The picture this image holds is stale for another reason than a new
+    /// revision (a fresh swapchain, a screenshot request).
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Adopt `rev`; true when the caller must upload the vertex data and
+    /// re-record the command buffer before submitting.
+    pub fn sync(&mut self, rev: u64) -> bool {
+        if self.rev != rev {
+            self.rev = rev;
+            self.dirty = true;
+        }
+        self.dirty
+    }
+
+    /// The command buffer has just been recorded for the adopted revision.
+    pub fn recorded(&mut self) {
+        self.dirty = false;
+    }
+}
+
+impl Default for ImageState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub(crate) unsafe fn unmap_if_present(device: &ash::Device, mem: vk::DeviceMemory) {
     if mem != vk::DeviceMemory::null() {
         device.unmap_memory(mem);
@@ -411,7 +485,7 @@ impl Renderer {
             views: Vec::new(),
             cmds: Vec::new(),
             img_fences: Vec::new(),
-            cb_dirty: Vec::new(),
+            img_state: Vec::new(),
             viewport: vk::Viewport::default(),
             scissor: vk::Rect2D::default(),
             images: Vec::new(),
@@ -444,7 +518,7 @@ impl Renderer {
             views: Vec::new(),
             cmds: Vec::new(),
             img_fences: Vec::new(),
-            cb_dirty: Vec::new(),
+            img_state: Vec::new(),
             viewport: vk::Viewport::default(),
             scissor: vk::Rect2D::default(),
             images: Vec::new(),
@@ -571,7 +645,8 @@ impl Renderer {
             device.destroy_image_view(v, None);
         }
         self.cmds = new_cmds;
-        self.cb_dirty = vec![true; image_count];
+        // a fresh image holds nothing: its first frame must be recorded
+        self.img_state = (0..image_count).map(|_| ImageState::new()).collect();
         self.img_fences = new_fences;
         self.views = new_views;
 
@@ -687,16 +762,35 @@ impl Renderer {
         self.shot_pending
     }
 
-    /// Write the captured frame as a PNG next to the exe.
-    /// Clears the ready flag so one request saves one file.
+    /// Copy the captured frame out of the mapped image into plain bytes and
+    /// clear the ready flag, so the caller can hand the buffer to a worker.
+    ///
+    /// This is the frame path's whole screenshot cost: one memcpy of
+    /// `w * h * 4`. The caller must already know the image is idle — the
+    /// per-image fence that guarded the blit — so no `device_wait_idle` is
+    /// needed here.
+    pub unsafe fn take_shot(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        if !self.shot_ready || self.shot_map.is_null() {
+            return None;
+        }
+        self.shot_ready = false;
+        let w = self.shot_extent.width;
+        let h = self.shot_extent.height;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let data = std::slice::from_raw_parts(self.shot_map as *const u8, (w * h * 4) as usize);
+        Some((data.to_vec(), w, h))
+    }
+
+    /// Write a captured frame as a PNG.
     ///
     /// Minimal PNG encoder: RGBA8, filter 0 per row, zlib "stored" deflate
     /// blocks (no compression) — no external crates, ~8 MB per 1080p shot.
-    pub unsafe fn write_png(&mut self, path: &str) -> Result<()> {
+    /// Free of the renderer on purpose: it runs on the scheduler's worker,
+    /// which must not touch Vulkan state.
+    pub fn write_png(data: &[u8], w: u32, h: u32, path: &str) -> Result<()> {
         use std::io::Write;
-        let w = self.shot_extent.width;
-        let h = self.shot_extent.height;
-        let data = std::slice::from_raw_parts(self.shot_map as *const u8, (w * h * 4) as usize);
 
         // BGRA (swapchain) -> RGBA, prefixed with a 0 filter byte per row
         let stride = (w * 4) as usize;
@@ -737,7 +831,6 @@ impl Renderer {
         write_chunk(&mut f, b"IHDR", &ihdr)?;
         write_chunk(&mut f, b"IDAT", &zlib)?;
         write_chunk(&mut f, b"IEND", &[])?;
-        self.shot_ready = false;
         Ok(())
     }
 
@@ -747,7 +840,7 @@ impl Renderer {
             device.free_command_buffers(self.cmd_pool, &self.cmds);
             self.cmds.clear();
         }
-        self.cb_dirty.clear();
+        self.img_state.clear();
         // per-image GPU timing pools (feature "profiling")
         #[cfg(feature = "profiling")]
         if let Some(g) = self.gpu.as_mut() {
@@ -803,8 +896,25 @@ impl Renderer {
     }
 
     pub fn mark_dirty(&mut self, img_idx: usize) {
-        if img_idx < self.cb_dirty.len() {
-            self.cb_dirty[img_idx] = true;
+        if let Some(s) = self.img_state.get_mut(img_idx) {
+            s.mark_dirty();
+        }
+    }
+
+    /// Bring this image up to `rev`. Returns true when the caller has to upload
+    /// the vertex data and re-record the command buffer before submitting: the
+    /// revision and the dirty flag can then never disagree.
+    pub fn sync(&mut self, img_idx: usize, rev: u64) -> bool {
+        match self.img_state.get_mut(img_idx) {
+            Some(s) => s.sync(rev),
+            None => false,
+        }
+    }
+
+    /// The command buffer now describes `rev`.
+    pub fn recorded(&mut self, img_idx: usize) {
+        if let Some(s) = self.img_state.get_mut(img_idx) {
+            s.recorded();
         }
     }
 
@@ -866,7 +976,7 @@ impl Renderer {
     }
 
     pub fn is_dirty(&self, img_idx: usize) -> bool {
-        self.cb_dirty[img_idx]
+        self.img_state[img_idx].dirty()
     }
 
     /// Fence that signals when this image's CB execution completes. Attach it
@@ -970,7 +1080,7 @@ impl Renderer {
             VERTEX_REGION_BYTES,
             self.vbuf_bytes,
         )?;
-        self.cb_dirty[img_idx] = false;
+        self.img_state[img_idx].recorded();
         // the image's fence was already waited on by ensure_image_idle this
         // frame (including skipped-record frames) — reset/record is safe here
         let cmd = self.cmds[img_idx];
@@ -1325,5 +1435,60 @@ mod tests {
     /// Region capacity for a swapchain: exactly the actual image count.
     fn region_capacity_for(actual_image_count: usize) -> usize {
         actual_image_count
+    }
+}
+
+#[cfg(test)]
+mod image_state_tests {
+    use super::ImageState;
+
+    #[test]
+    fn a_fresh_image_is_always_dirty() {
+        let mut s = ImageState::new();
+        assert_eq!(s.rev_for_test(), ImageState::NEVER);
+        assert!(s.sync(1), "the first frame must be recorded");
+    }
+
+    #[test]
+    fn the_same_revision_twice_records_once() {
+        let mut s = ImageState::new();
+        assert!(s.sync(7));
+        s.recorded();
+        assert!(!s.sync(7), "an image holding the revision needs no work");
+    }
+
+    #[test]
+    fn a_new_revision_records_again() {
+        let mut s = ImageState::new();
+        assert!(s.sync(7));
+        s.recorded();
+        assert!(s.sync(8));
+        assert!(s.dirty());
+    }
+
+    #[test]
+    fn recorded_clears_the_flag() {
+        let mut s = ImageState::new();
+        assert!(s.sync(3));
+        assert!(s.dirty());
+        s.recorded();
+        assert!(!s.dirty());
+    }
+
+    #[test]
+    fn a_recreated_image_starts_over() {
+        let mut s = ImageState::new();
+        assert!(s.sync(5));
+        s.recorded();
+        s.reset();
+        assert!(s.dirty(), "a recreated image holds nothing: it must redraw");
+        assert!(s.sync(5), "even the revision that was current must redraw");
+    }
+
+    impl ImageState {
+        #[cfg(feature = "dev")]
+        pub fn rev_for_test(&self) -> u64 {
+            self.rev
+        }
     }
 }
