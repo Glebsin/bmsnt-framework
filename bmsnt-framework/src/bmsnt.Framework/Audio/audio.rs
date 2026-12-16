@@ -16,7 +16,7 @@ pub mod mixer;
 pub mod pcm;
 #[path = "playback.rs"]
 pub mod playback;
-#[path = "probe/mod.rs"]
+#[path = "Probe/mod.rs"]
 pub mod probe;
 #[path = "queue.rs"]
 pub mod queue;

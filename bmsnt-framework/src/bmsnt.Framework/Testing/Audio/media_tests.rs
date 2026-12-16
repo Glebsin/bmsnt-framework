@@ -57,7 +57,7 @@ mod decode {
     }
 
     /// Assets shipped with the crate: a 0.25 s 440 Hz mono tone in each
-    /// container. `assets/test/` is small (~20 KB total) and lets the decoder be
+    /// container. `assets/Test/` is small (~20 KB total) and lets the decoder be
     /// tested on compressed formats without needing an external fixture.
     fn asset(name: &str) -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

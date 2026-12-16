@@ -45,7 +45,7 @@ hotpath = "0.33"
 
 [[bin]]
 name = "bmsnt_test_browser"
-path = "src/bmsnt.Framework/TestBrowser/main.rs"
+path = "src/bmsnt.Framework/Testbrowser/main.rs"
 
 [dev-dependencies]
 # the Mixer::mix baseline: a benchmark, never a shipped dependency
@@ -55,7 +55,7 @@ criterion = { version = "0.5", default-features = false }
 name = "mixer_mix"
 # with the rest of the dev tooling under `Testing/`: the crate root keeps only
 # Cargo.toml, Cargo.lock and build.rs
-path = "src/bmsnt.Framework/Testing/benches/mixer_mix.rs"
+path = "src/bmsnt.Framework/Testing/Benches/mixer_mix.rs"
 harness = false
 
 [features]

@@ -3,7 +3,7 @@
 //! Layout (component style): `Audio` (WASAPI output, mixer, decoding, PCM
 //! cache), `Bms` (chart parsing and keysound scheduling), `Graphics` (Vulkan
 //! backend, sprites, primitives), `Input`, `Logging`, `Platform` (SDL3 window),
-//! `Statistics`, `Text`, `TestBrowser` (the stand, its UI and its scenes),
+//! `Statistics`, `Text`, `Testbrowser` (the stand, its UI and its scenes),
 //! `Testing` (engine regressions) and `Jobs` (off-frame work). The
 //! PascalCase folder name needs explicit `#[path]` attributes — Rust module
 //! identifiers cannot contain a dot.
@@ -29,7 +29,7 @@ pub mod jobs;
 /// The test stand: [`Scene`], [`UiLayer`], [`LayoutConfig`], the frame loop
 /// ([`GameHost`](test_browser::GameHost)), the browser's UI and its scenes.
 #[cfg(feature = "dev")]
-#[path = "TestBrowser/contract.rs"]
+#[path = "Testbrowser/contract.rs"]
 pub mod test_browser;
 #[path = "Testing/testing.rs"]
 pub mod testing;

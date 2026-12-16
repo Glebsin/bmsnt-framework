@@ -8,6 +8,7 @@
 use anyhow::Result;
 
 pub mod host;
+#[path = "Ui/mod.rs"]
 pub mod ui;
 pub use crate::jobs::{Job, Scheduler};
 pub use host::GameHost;

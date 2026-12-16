@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 mod alloc_counter;
+#[path = "Scenes/mod.rs"]
 mod scenes;
 
 use anyhow::Result;
