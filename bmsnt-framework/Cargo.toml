@@ -45,14 +45,7 @@ hotpath = "0.33"
 
 [[bin]]
 name = "bmsnt_test_browser"
-path = "src/bin/bmsnt_test_browser/main.rs"
-
-# Diagnostic tool for the audio subsystem: built only on demand with
-# `cargo build --features audio-probe`, never by a plain build.
-[[bin]]
-name = "bmsnt_audio_probe"
-path = "src/bin/bmsnt_audio_probe/main.rs"
-required-features = ["audio-probe"]
+path = "src/bmsnt.Framework/TestBrowser/main.rs"
 
 [dev-dependencies]
 # the Mixer::mix baseline: a benchmark, never a shipped dependency
@@ -60,9 +53,9 @@ criterion = { version = "0.5", default-features = false }
 
 [[bench]]
 name = "mixer_mix"
-# under src/ with the rest of the code: the crate root keeps only Cargo.toml,
-# Cargo.lock and build.rs
-path = "src/benches/mixer_mix.rs"
+# with the rest of the dev tooling under `Testing/`: the crate root keeps only
+# Cargo.toml, Cargo.lock and build.rs
+path = "src/bmsnt.Framework/Testing/benches/mixer_mix.rs"
 harness = false
 
 [features]
@@ -71,7 +64,6 @@ harness = false
 # surface
 default = ["dev"]
 dev = []
-audio-probe = []
 hotpath = ["hotpath/hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 hotpath-mcp = ["hotpath", "hotpath/hotpath-mcp"]

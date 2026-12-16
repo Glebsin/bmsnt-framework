@@ -13,13 +13,13 @@ use std::sync::Arc;
 
 use bmsnt_framework::input::actions::sdl::*;
 
-use crate::test_scene::TestCase;
 use bmsnt_framework::audio::feeder::Feeder;
 use bmsnt_framework::audio::pcm::PcmTable;
 use bmsnt_framework::bms::BmsSong;
 use bmsnt_framework::graphics::primitives::Rect;
 use bmsnt_framework::graphics::sprites::SpriteBatcher;
 use bmsnt_framework::input::InputCore;
+use bmsnt_framework::test_browser::Scene;
 use bmsnt_framework::text::Vertex;
 
 /// Characters the path field accepts, by physical key.
@@ -560,7 +560,7 @@ fn inside(r: &Rect, x: f32, y: f32) -> bool {
     x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
 }
 
-impl TestCase for AudioPlayerScreen {
+impl Scene for AudioPlayerScreen {
     fn name(&self) -> &'static str {
         "AUDIO PLAYER"
     }
@@ -1056,6 +1056,24 @@ pub(crate) fn stamp<'a>(buf: &'a mut [u8; 5], seconds: f64) -> &'a str {
 #[cfg(test)]
 mod frame_input_tests {
     use super::*;
+
+    /// The clock stamps are drawn every frame, so they must not allocate: with
+    /// `format!` this would be two strings per frame for a value that changes
+    /// once a second.
+    #[test]
+    fn a_clock_stamp_needs_no_heap_buffer() {
+        let mut buf = [b'0'; 5];
+        assert_eq!(stamp(&mut buf, 0.0), "00:00");
+        assert_eq!(stamp(&mut buf, 65.0), "01:05");
+        assert_eq!(stamp(&mut buf, 3_599.9), "59:59");
+
+        crate::alloc_counter::reset_alloc_stats();
+        for i in 0..1_000u64 {
+            let _ = stamp(&mut buf, i as f64);
+        }
+        let (allocs, _) = crate::alloc_counter::alloc_stats();
+        assert_eq!(allocs, 0, "stamping allocated {allocs} times");
+    }
 
     /// A pack root keeps its songs one or two directories down, so pasting the
     /// root has to find the chart instead of reporting NOT FOUND.

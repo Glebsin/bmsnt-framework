@@ -1,17 +1,21 @@
-//! Browser UI drawables (the `osu.Framework.Testing.Drawables` analog):
-//! immediate-mode hit-test rects, app state and a one-shot `draw` of all
-//! panels, buttons and text, rendered by the sprite batcher. Layout lives
-//! in design space (`theme`).
+//! The browser's panels (the `osu.Framework.Testing.Drawables` analog): the
+//! top bar, the sidebar, the actions panel and their text, drawn by the sprite
+//! batcher in design space. Immediate-mode: hit-test rects are derived from the
+//! same layout the draw pass uses, so the two can never disagree.
+//!
+//! Named `panels`, not `chrome`: the panels are what this draws, and nothing
+//! here has anything to do with a browser engine.
 
 mod layout;
+pub mod palette;
 
-pub use bmsnt_framework::dev::{Hover, ListRow, UiBuffers, UiState};
+pub use crate::test_browser::{Hover, ListRow, UiBuffers, UiState};
 pub use layout::{hover_of, list_rows, list_rows_into, Layout};
 
-use bmsnt_framework::graphics::sprites::SpriteBatcher;
-use bmsnt_framework::text::build_text_into;
+use crate::graphics::sprites::SpriteBatcher;
+use crate::text::build_text_into;
 
-use crate::design_palette::*;
+use crate::test_browser::ui::palette::*;
 
 /// Draw the whole UI: background, panels, buttons and text. The rows must be
 /// laid out into `buffers` before the call; `hover` is what the cursor is over,
@@ -431,7 +435,7 @@ impl BrowserUi {
             | (self.state.running as u64) << 40
     }
 }
-impl bmsnt_framework::dev::UiLayer for BrowserUi {
+impl crate::test_browser::UiLayer for BrowserUi {
     fn draw(
         &mut self,
         sprites: &mut SpriteBatcher,
@@ -460,8 +464,8 @@ impl bmsnt_framework::dev::UiLayer for BrowserUi {
         BrowserUi::sig(self)
     }
 
-    fn hit_test(&mut self, mx: f32, my: f32) -> Option<bmsnt_framework::dev::UiHit> {
-        use bmsnt_framework::dev::{TransportAction, UiHit};
+    fn hit_test(&mut self, mx: f32, my: f32) -> Option<crate::test_browser::UiHit> {
+        use crate::test_browser::{TransportAction, UiHit};
         if self.layout.shot_btn.hit(mx, my) {
             return Some(UiHit {
                 screenshot: true,

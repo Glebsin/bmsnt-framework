@@ -15,8 +15,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bmsnt_framework::audio::device::{EventHandle, Loopback};
-use bmsnt_framework::audio::pcm::Pcm;
+use crate::audio::device::{EventHandle, Loopback};
+use crate::audio::pcm::Pcm;
 
 use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_SILENT;
@@ -82,14 +82,14 @@ pub fn spawn_capture(
     std::thread::spawn(move || {
         // COM must be initialised on this thread: everything below creates COM
         // objects, and the engine's audio thread does the same on its own
-        let apartment = match bmsnt_framework::audio::device::ComApartment::init() {
+        let apartment = match crate::audio::device::ComApartment::init() {
             Ok(apartment) => apartment,
             Err(e) => {
                 eprintln!("loopback capture: COM init failed: {e:#}");
                 return;
             }
         };
-        let (loopback, event) = match bmsnt_framework::audio::device::open_loopback(&endpoint_id) {
+        let (loopback, event) = match crate::audio::device::open_loopback(&endpoint_id) {
             Ok(pair) => pair,
             Err(e) => {
                 eprintln!("loopback capture unavailable: {e:#}");

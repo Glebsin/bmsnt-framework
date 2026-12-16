@@ -1,5 +1,5 @@
 //! Regression suites that belong to the engine: the audio, media and playback
-//! tests. The test browser application lives in `src/bin/bmsnt_test_browser/`.
+//! tests. The test browser application lives in `src/bmsnt_test_browser/`.
 
 #[cfg(test)]
 #[path = "Audio/audio_tests.rs"]

@@ -1,16 +1,28 @@
 //! Test browser: thin shell, the loop lives in the library (`dev::GameHost`).
 #![cfg_attr(not(feature = "hotpath"), windows_subsystem = "windows")]
 
-mod chrome;
-mod design_palette;
+#[cfg(test)]
+mod alloc_counter;
 mod scenes;
-mod test_scene;
 
 use anyhow::Result;
-use bmsnt_framework::dev::{GameHost, RendererTarget, Scene, UiLayer};
+use bmsnt_framework::test_browser::{BrowserUi, GameHost, RendererTarget, Scene, UiLayer};
 
 #[hotpath::main]
 fn main() -> Result<()> {
+    // `--audio-probe` runs the audio measurements and exits: no window, no
+    // Vulkan, no SDL. The modes come from environment variables, which the
+    // harnesses already set, so this stays a single flag on a single binary.
+    if std::env::args().skip(1).any(|a| a == "--audio-probe") {
+        bmsnt_framework::logging::init_log("bmsnt_audio_probe.log");
+        let result = bmsnt_framework::audio::probe::run();
+        match &result {
+            Ok(()) => bmsnt_framework::elog!("probe: done"),
+            Err(e) => bmsnt_framework::elog!("probe: FAILED: {e:?}"),
+        }
+        bmsnt_framework::logging::shutdown_log();
+        return result;
+    }
     bmsnt_framework::logging::init_log("bmsnt_test_browser.log");
     std::panic::set_hook(Box::new(|info| {
         bmsnt_framework::elog!("PANIC: {info}");
@@ -76,14 +88,14 @@ unsafe fn run() -> Result<()> {
     ];
     let items = scenes.iter().map(|s| (s.name(), s.folder())).collect();
     let actions = scenes.iter().map(|s| !s.auto_start()).collect();
-    let ui: Box<dyn UiLayer> = Box::new(chrome::BrowserUi::new(
-        chrome::UiState::from_env(),
+    let ui: Box<dyn UiLayer> = Box::new(BrowserUi::new(
+        bmsnt_framework::test_browser::ui::UiState::from_env(),
         items,
         actions,
     ));
     let result = GameHost::new(
         RendererTarget::from_env(),
-        design_palette::layout_config(),
+        bmsnt_framework::test_browser::ui::palette::layout_config(),
         scenes,
         ui,
     )?

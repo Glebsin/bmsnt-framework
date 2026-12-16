@@ -6,49 +6,14 @@
 //! binary's counting allocator, so a reintroduced `Vec::new()` or `format!`
 //! fails here instead of only showing up in a profiler.
 
-use bmsnt_framework::graphics::sprites::SpriteBatcher;
-use bmsnt_framework::input::actions::sdl::*;
-use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
-use std::cell::Cell;
+use crate::graphics::sprites::SpriteBatcher;
+use crate::input::actions::sdl::*;
+// The crate has exactly one counting allocator (in the engine's audio tests);
+// these panel tests measure allocations through it instead of defining a second
+// `#[global_allocator]`, which a single crate cannot have.
+use crate::testing::audio_tests::{alloc_stats, reset_alloc_stats};
 
-thread_local! {
-    static ALLOCS: Cell<usize> = const { Cell::new(0) };
-    static FREES: Cell<usize> = const { Cell::new(0) };
-}
-
-struct Counting;
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, l: AllocLayout) -> *mut u8 {
-        ALLOCS.with(|c| c.set(c.get() + 1));
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn alloc_zeroed(&self, l: AllocLayout) -> *mut u8 {
-        ALLOCS.with(|c| c.set(c.get() + 1));
-        unsafe { System.alloc_zeroed(l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: AllocLayout, n: usize) -> *mut u8 {
-        ALLOCS.with(|c| c.set(c.get() + 1));
-        unsafe { System.realloc(p, l, n) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: AllocLayout) {
-        FREES.with(|c| c.set(c.get() + 1));
-        unsafe { System.dealloc(p, l) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
-
-fn alloc_stats() -> (usize, usize) {
-    (ALLOCS.with(|c| c.get()), FREES.with(|c| c.get()))
-}
-
-fn reset_alloc_stats() {
-    ALLOCS.with(|c| c.set(0));
-    FREES.with(|c| c.set(0));
-}
-use crate::chrome::{self, Layout, UiBuffers, UiState};
+use super::{Layout, UiBuffers, UiState};
 
 const RES: (f32, f32) = (1920.0, 1080.0);
 const ITEMS: &[(&str, &str)] = &[
@@ -78,14 +43,14 @@ fn draw(
 ) -> Frame {
     sprites.begin();
     let layout = Layout::new();
-    chrome::list_rows_into(
+    super::list_rows_into(
         &mut buffers.rows,
         &mut buffers.seen,
         items,
         &ui.expanded_folders,
     );
-    let hover = chrome::hover_of(&layout, &buffers.rows, true, true, 640.0, 360.0);
-    chrome::draw(
+    let hover = super::hover_of(&layout, &buffers.rows, true, true, 640.0, 360.0);
+    super::draw(
         sprites, buffers, &layout, ui, items, hover, RES, status, true, false, true,
     );
     Frame {
@@ -182,9 +147,9 @@ fn hover_changes_only_when_the_cursor_crosses_a_row() {
     let ui = ui_state();
     let mut rows = Vec::new();
     let mut seen = Vec::new();
-    chrome::list_rows_into(&mut rows, &mut seen, ITEMS, &ui.expanded_folders);
+    super::list_rows_into(&mut rows, &mut seen, ITEMS, &ui.expanded_folders);
     assert!(rows.len() >= 2, "two rows to move between");
-    let hit = |x: f32, y: f32| chrome::hover_of(&layout, &rows, false, false, x, y);
+    let hit = |x: f32, y: f32| super::hover_of(&layout, &rows, false, false, x, y);
 
     let first = &rows[0].rect;
     let a = hit(first.x + 2.0, first.y + 2.0);
@@ -256,25 +221,4 @@ fn rows_keep_their_order_and_text_lines_keep_their_content() {
     assert_eq!(folders, vec!["AUDIO", "INPUT"]);
     let tests: Vec<_> = buffers.rows.iter().filter_map(|r| r.test).collect();
     assert_eq!(tests, vec![0, 1, 2], "every test row keeps its item index");
-}
-
-/// The clock stamps are drawn every frame, so they must not allocate: with
-/// `format!` this would be two strings per frame for a value that changes once
-/// a second.
-#[test]
-fn a_clock_stamp_needs_no_heap_buffer() {
-    let mut buf = [b'0'; 5];
-    assert_eq!(crate::scenes::audio_player::stamp(&mut buf, 0.0), "00:00");
-    assert_eq!(crate::scenes::audio_player::stamp(&mut buf, 65.0), "01:05");
-    assert_eq!(
-        crate::scenes::audio_player::stamp(&mut buf, 3_599.9),
-        "59:59"
-    );
-
-    reset_alloc_stats();
-    for i in 0..1_000u64 {
-        let _ = crate::scenes::audio_player::stamp(&mut buf, i as f64);
-    }
-    let (allocs, _) = alloc_stats();
-    assert_eq!(allocs, 0, "stamping allocated {allocs} times");
 }

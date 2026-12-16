@@ -3,9 +3,9 @@
 //! changed and to move whenever something does.
 
 use crate::scenes::audio_player::{self, quant_position, AudioPlayerScreen, SIG_STEP};
-use crate::test_scene::TestCase;
 use bmsnt_framework::input::actions::sdl::*;
 use bmsnt_framework::input::InputCore;
+use bmsnt_framework::test_browser::Scene;
 
 #[test]
 fn the_signature_holds_still_when_nothing_changes() {

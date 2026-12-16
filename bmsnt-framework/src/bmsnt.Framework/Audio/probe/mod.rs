@@ -1,29 +1,42 @@
-//! Probe: list render endpoints, open the default one through `IAudioClient3`
-//! shared mode, print what the engine actually gave us, run silence for a few
-//! seconds and dump the telemetry.
-//!
-//! Modes, all optional:
-//! - `BMSNT_AUDIO_TONE=1` queues a 440 Hz tone through the live mixer;
-//! - `BMSNT_BMS=<chart>` loads a BMS chart, decodes every `#WAV`, renders the
-//!   first `BMSNT_BMS_SECS` seconds offline and writes a WAV next to the chart;
-//! - `BMSNT_BMS_PLAY=<chart>` plays that chart live through WASAPI, driven by
-//!   `IAudioClock` (`BMSNT_PLAY_SECS`, `BMSNT_PLAY_PAUSE_AT`).
+//  Audio measurements: endpoint telemetry, offline chart render, live playback
+//  A/B, decode scan.
+//
+//  This is library code, not a separate binary: `bmsnt_test_browser
+//  --audio-probe` calls [`run`], which returns before any window or Vulkan
+//  object exists. The modes are selected by environment variables, because the
+//  harnesses that drive them (`tools/check_pcm.sh`, `tools/ab_sync.sh`) already
+//  speak in variables.
+
+pub mod ab;
+pub mod measure;
+
+//  Probe entry point: the audio measurement modes, driven by environment
+//  variables. Reached through `bmsnt_test_browser --audio-probe`, so the whole
+//  project is one binary: no window is created on this path.
+//
+//  Probe: list render endpoints, open the default one through `IAudioClient3`
+//  shared mode, print what the engine actually gave us, run silence for a few
+//  seconds and dump the telemetry.
+//
+//  Modes, all optional:
+//  - `BMSNT_AUDIO_TONE=1` queues a 440 Hz tone through the live mixer;
+//  - `BMSNT_BMS=<chart>` loads a BMS chart, decodes every `#WAV`, renders the
+//    first `BMSNT_BMS_SECS` seconds offline and writes a WAV next to the chart;
+//  - `BMSNT_BMS_PLAY=<chart>` plays that chart live through WASAPI, driven by
+//    `IAudioClock` (`BMSNT_PLAY_SECS`, `BMSNT_PLAY_PAUSE_AT`).
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-mod ab;
-mod measure;
+use crate::audio::device::{self, ComApartment};
+use crate::audio::pcm::PcmTable;
+use crate::audio::playback::{Now, Playback, Silence, State};
+use crate::audio::render::{render_offline_stats, write_wav_i16};
+use crate::audio::stream::StreamEnd;
+use crate::audio::Engine;
+use crate::bms::BmsSong;
 
-use bmsnt_framework::audio::device::{self, ComApartment};
-use bmsnt_framework::audio::pcm::PcmTable;
-use bmsnt_framework::audio::playback::{Now, Playback, Silence, State};
-use bmsnt_framework::audio::render::{render_offline_stats, write_wav_i16};
-use bmsnt_framework::audio::stream::StreamEnd;
-use bmsnt_framework::audio::Engine;
-use bmsnt_framework::bms::BmsSong;
-
-fn main() -> anyhow::Result<()> {
+pub fn run() -> anyhow::Result<()> {
     // `BMSNT_DECODE_SCAN=<dir>` decodes every audio file in a folder and prints
     // its format plus two checksums, so the whole sample set can be compared
     // against another decoder in one pass
@@ -48,7 +61,7 @@ fn main() -> anyhow::Result<()> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("?")
                 .to_string();
-            match bmsnt_framework::audio::decode::decode_file(&path) {
+            match crate::audio::decode::decode_file(&path) {
                 Ok(pcm) => {
                     let sum: f64 = pcm.samples.iter().map(|s| *s as f64).sum();
                     let peak = pcm.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
@@ -96,7 +109,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     if let Ok(sample) = std::env::var("BMSNT_DECODE") {
-        let pcm = bmsnt_framework::audio::decode::decode_file(std::path::Path::new(&sample))?;
+        let pcm = crate::audio::decode::decode_file(std::path::Path::new(&sample))?;
         let peak = pcm.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         println!(
             "{}: {} Hz, {} ch, {} frames = {:.3} s, peak {:.4}",
@@ -303,7 +316,7 @@ fn main() -> anyhow::Result<()> {
             samples.push(v);
             samples.push(v);
         }
-        let pcm = std::sync::Arc::new(bmsnt_framework::audio::pcm::Pcm {
+        let pcm = std::sync::Arc::new(crate::audio::pcm::Pcm {
             samples,
             channels: 2,
             sample_rate: rate,
@@ -311,7 +324,7 @@ fn main() -> anyhow::Result<()> {
         let ok = engine.play(
             1,
             1,
-            bmsnt_framework::audio::queue::Class::Ui,
+            crate::audio::queue::Class::Ui,
             1.0,
             pcm,
             None,
@@ -393,8 +406,8 @@ fn run_record_wav(out: &str) -> anyhow::Result<()> {
     let endpoint_id = match endpoint {
         Some(id) => id,
         None => {
-            let _ap = bmsnt_framework::audio::device::ComApartment::init()?;
-            let output = bmsnt_framework::audio::device::open_default()?;
+            let _ap = crate::audio::device::ComApartment::init()?;
+            let output = crate::audio::device::open_default()?;
             output.info.endpoint_id.clone()
         }
     };
@@ -484,7 +497,7 @@ fn write_wav_f32(
 /// Decode every sample of a chart and write it as one s16 stereo blob plus an
 /// index of `id name frames rate channels offset_bytes`.
 fn run_decode_dump(path: &std::path::Path) -> anyhow::Result<()> {
-    let table = PcmTable::with_capacity(bmsnt_framework::audio::PCM_TABLE_CAPACITY);
+    let table = PcmTable::with_capacity(crate::audio::PCM_TABLE_CAPACITY);
     let song = BmsSong::load(path, &table)?;
     let out = std::env::var("BMSNT_DECODE_DUMP")?;
     let mut blob: Vec<u8> = Vec::new();
@@ -531,11 +544,11 @@ fn run_decode_dump(path: &std::path::Path) -> anyhow::Result<()> {
 /// LR2 comparison. The mixer is never modified: this mode only decides which
 /// `StartCmd`s to push and at which frame.
 fn run_mix_lr2(path: &std::path::Path) -> anyhow::Result<()> {
-    use bmsnt_framework::audio::mixer::Mixer;
-    use bmsnt_framework::audio::queue::{channel, Class, Cmd, StartCmd};
-    use bmsnt_framework::bms::{frames_at_us, sound_key};
+    use crate::audio::mixer::Mixer;
+    use crate::audio::queue::{channel, Class, Cmd, StartCmd};
+    use crate::bms::{frames_at_us, sound_key};
 
-    let table = PcmTable::with_capacity(bmsnt_framework::audio::PCM_TABLE_CAPACITY);
+    let table = PcmTable::with_capacity(crate::audio::PCM_TABLE_CAPACITY);
     let song = BmsSong::load(path, &table)?;
     let rate: u32 = std::env::var("BMSNT_BMS_RATE")
         .ok()
@@ -719,9 +732,9 @@ fn run_mix_lr2(path: &std::path::Path) -> anyhow::Result<()> {
 /// list (`<ms> <kind> <wav id>`), which separates "same engine, same grid" from
 /// "same engine, our own grid".
 fn run_lr2_compat(path: &std::path::Path) -> anyhow::Result<()> {
-    use bmsnt_framework::bms::sound_key;
+    use crate::bms::sound_key;
 
-    let table = PcmTable::with_capacity(bmsnt_framework::audio::PCM_TABLE_CAPACITY);
+    let table = PcmTable::with_capacity(crate::audio::PCM_TABLE_CAPACITY);
     let song = BmsSong::load(path, &table)?;
     let rate: u32 = std::env::var("BMSNT_BMS_RATE")
         .ok()
@@ -846,7 +859,7 @@ fn lr2_resample(src: &[i16], ch: usize, src_rate: u32, dst_rate: u32) -> Vec<i16
 /// through symphonia into one PCM table, then render the first seconds of
 /// keysounds with the real mixer and write the result as a WAV.
 fn run_bms_probe(path: &std::path::Path) -> anyhow::Result<()> {
-    let table = PcmTable::with_capacity(bmsnt_framework::audio::PCM_TABLE_CAPACITY);
+    let table = PcmTable::with_capacity(crate::audio::PCM_TABLE_CAPACITY);
     let started = Instant::now();
     let song = BmsSong::load(path, &table)?;
     let load_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1025,8 +1038,8 @@ fn run_bms_playback(path: &std::path::Path) -> anyhow::Result<()> {
 
     // a loopback capture on its own thread, independent of this loop and its
     // pauses; it only listens to what the device plays
-    let mut pause_snapshot: Option<bmsnt_framework::audio::stream::Snapshot> = None;
-    let mut transitions: Vec<(&'static str, bmsnt_framework::audio::stream::Snapshot)> = Vec::new();
+    let mut pause_snapshot: Option<crate::audio::stream::Snapshot> = None;
+    let mut transitions: Vec<(&'static str, crate::audio::stream::Snapshot)> = Vec::new();
     let stop_at: Option<f64> = std::env::var("BMSNT_PLAY_STOP_AT")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -1378,7 +1391,7 @@ fn run_bms_playback(path: &std::path::Path) -> anyhow::Result<()> {
             println!("  measurement       invalid: the capture stopped delivering audio");
         }
 
-        let measure_one = |label: &str, snap: &bmsnt_framework::audio::stream::Snapshot| {
+        let measure_one = |label: &str, snap: &crate::audio::stream::Snapshot| {
             let Some(offset) = device_offset else {
                 println!("  {label} measurement skipped: calibration invalid");
                 return;
@@ -1536,7 +1549,7 @@ fn run_bms_playback(path: &std::path::Path) -> anyhow::Result<()> {
 
 /// Adapter: the stream publishes the silence report, the transport speaks
 /// `Silence`.
-fn playback_silence(snap: &bmsnt_framework::audio::stream::Snapshot) -> Silence {
+fn playback_silence(snap: &crate::audio::stream::Snapshot) -> Silence {
     Silence {
         count: snap.silence_count,
         from_head: snap.silence_from,
@@ -1548,8 +1561,8 @@ fn playback_silence(snap: &bmsnt_framework::audio::stream::Snapshot) -> Silence 
 /// render frame) if the spacing and spread check out.
 fn calibrate(
     engine: &mut Engine,
-    stats: &std::sync::Arc<bmsnt_framework::audio::stream::Stats>,
-    info: &bmsnt_framework::audio::StreamInfo,
+    stats: &std::sync::Arc<crate::audio::stream::Stats>,
+    info: &crate::audio::StreamInfo,
     rate: u32,
     buffer: &measure::Capture,
     label: &str,
@@ -1566,13 +1579,13 @@ fn calibrate(
             .play_ref(
                 u64::MAX,
                 0,
-                bmsnt_framework::audio::queue::Class::Ui,
+                crate::audio::queue::Class::Ui,
                 1.0,
                 slot,
                 Some(frame),
                 0,
                 None,
-                bmsnt_framework::audio::queue::SOURCE_ORDER_NONE,
+                crate::audio::queue::SOURCE_ORDER_NONE,
             )
             .is_ok()
         {
@@ -1666,7 +1679,7 @@ fn run_loopback_tone(endpoint_id: &str) -> anyhow::Result<()> {
         samples.push(v);
         samples.push(v);
     }
-    let tone = std::sync::Arc::new(bmsnt_framework::audio::pcm::Pcm {
+    let tone = std::sync::Arc::new(crate::audio::pcm::Pcm {
         samples,
         channels: 2,
         sample_rate: rate,
@@ -1687,13 +1700,13 @@ fn run_loopback_tone(endpoint_id: &str) -> anyhow::Result<()> {
     let queued = engine.play_ref(
         1,
         0,
-        bmsnt_framework::audio::queue::Class::Ui,
+        crate::audio::queue::Class::Ui,
         1.0,
         slot,
         Some(head + rate as u64 / 10),
         0,
         None,
-        bmsnt_framework::audio::queue::SOURCE_ORDER_NONE,
+        crate::audio::queue::SOURCE_ORDER_NONE,
     );
     println!("tone queued: {queued:?}");
     println!("tone: {tone_seconds} s at 1 kHz, amplitude {amp}, capture opened at {opened:?}");
@@ -1741,7 +1754,7 @@ fn run_loopback_tone(endpoint_id: &str) -> anyhow::Result<()> {
             samples.push(v);
             samples.push(v);
         }
-        let pcm = std::sync::Arc::new(bmsnt_framework::audio::pcm::Pcm {
+        let pcm = std::sync::Arc::new(crate::audio::pcm::Pcm {
             samples,
             channels: 2,
             sample_rate: 44_100,
@@ -1754,13 +1767,13 @@ fn run_loopback_tone(endpoint_id: &str) -> anyhow::Result<()> {
             let _ = engine.play_ref(
                 index,
                 0,
-                bmsnt_framework::audio::queue::Class::Keysound,
+                crate::audio::queue::Class::Keysound,
                 1.0,
                 slot,
                 Some(head + rate as u64 / 50),
                 0,
                 None,
-                bmsnt_framework::audio::queue::SOURCE_ORDER_NONE,
+                crate::audio::queue::SOURCE_ORDER_NONE,
             );
         }
         let mut mix_peak = 0.0f32;
@@ -1799,7 +1812,7 @@ fn run_loopback_tone(endpoint_id: &str) -> anyhow::Result<()> {
 /// One Engine, one capture client, many small trials: how many simultaneous
 /// voices of which class, scheduled how, actually reach the device.
 fn run_voice_matrix(endpoint_id: &str) -> anyhow::Result<()> {
-    use bmsnt_framework::audio::queue::Class;
+    use crate::audio::queue::Class;
 
     let mut engine = Engine::start()?;
     let rate = engine.info.sample_rate;
@@ -1829,7 +1842,7 @@ fn run_voice_matrix(endpoint_id: &str) -> anyhow::Result<()> {
         samples.push(v);
         samples.push(v);
     }
-    let pcm = std::sync::Arc::new(bmsnt_framework::audio::pcm::Pcm {
+    let pcm = std::sync::Arc::new(crate::audio::pcm::Pcm {
         samples,
         channels: 2,
         sample_rate: rate,
@@ -1866,7 +1879,7 @@ fn run_voice_matrix(endpoint_id: &str) -> anyhow::Result<()> {
                             Some(frame),
                             0,
                             None,
-                            bmsnt_framework::audio::queue::SOURCE_ORDER_NONE,
+                            crate::audio::queue::SOURCE_ORDER_NONE,
                         )
                         .is_ok()
                     {
@@ -1913,7 +1926,7 @@ fn run_voice_matrix(endpoint_id: &str) -> anyhow::Result<()> {
             samples.push(v);
             samples.push(v);
         }
-        let pcm = std::sync::Arc::new(bmsnt_framework::audio::pcm::Pcm {
+        let pcm = std::sync::Arc::new(crate::audio::pcm::Pcm {
             samples,
             channels: 2,
             sample_rate: 44_100,
@@ -1926,13 +1939,13 @@ fn run_voice_matrix(endpoint_id: &str) -> anyhow::Result<()> {
             let _ = engine.play_ref(
                 index,
                 0,
-                bmsnt_framework::audio::queue::Class::Keysound,
+                crate::audio::queue::Class::Keysound,
                 1.0,
                 slot,
                 Some(head + rate as u64 / 50),
                 0,
                 None,
-                bmsnt_framework::audio::queue::SOURCE_ORDER_NONE,
+                crate::audio::queue::SOURCE_ORDER_NONE,
             );
         }
         let mut mix_peak = 0.0f32;

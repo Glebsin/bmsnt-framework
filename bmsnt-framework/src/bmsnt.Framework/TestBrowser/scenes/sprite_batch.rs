@@ -1,4 +1,3 @@
-use crate::test_scene::TestCase;
 /// stress scene: GPU-animated wobble sprites (target 1% low < 1 ms).
 /// Instances are built ONCE (base position + seed); the per-frame wobble is
 /// computed in the vertex shader from the per-image frame-time uniform, so
@@ -7,6 +6,7 @@ use crate::test_scene::TestCase;
 use bmsnt_framework::graphics::primitives::Rect;
 use bmsnt_framework::graphics::sprites::SpriteBatcher;
 use bmsnt_framework::input::InputCore;
+use bmsnt_framework::test_browser::Scene;
 use bmsnt_framework::text::Vertex;
 
 /// 1200 moving rounded sprites (40x30 grid + wobble), covering the FULL game area
@@ -68,7 +68,7 @@ impl SpriteBatchScreen {
     }
 }
 
-impl TestCase for SpriteBatchScreen {
+impl Scene for SpriteBatchScreen {
     fn name(&self) -> &'static str {
         "Sprites"
     }

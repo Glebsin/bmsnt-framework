@@ -3,10 +3,10 @@
 //! pressed keys highlight, and the readable key combination string is shown
 //! below ("pressed:").
 
-use crate::test_scene::TestCase;
 use bmsnt_framework::graphics::primitives::Rect;
 use bmsnt_framework::graphics::sprites::SpriteBatcher;
 use bmsnt_framework::input::InputCore;
+use bmsnt_framework::test_browser::Scene;
 use bmsnt_framework::text::Vertex;
 
 use bmsnt_framework::input::actions::sdl::*;
@@ -211,7 +211,7 @@ impl KeyCombinationScreen {
     }
 }
 
-impl TestCase for KeyCombinationScreen {
+impl Scene for KeyCombinationScreen {
     fn name(&self) -> &'static str {
         "KEY COMBINATION"
     }

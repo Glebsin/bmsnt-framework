@@ -8,9 +8,10 @@
 use anyhow::Result;
 
 pub mod host;
-pub mod scheduler;
+pub mod ui;
+pub use crate::jobs::{Job, Scheduler};
 pub use host::GameHost;
-pub use scheduler::{Job, Scheduler};
+pub use ui::BrowserUi;
 
 use crate::graphics::primitives::Rect;
 use crate::graphics::sprites::SpriteBatcher;

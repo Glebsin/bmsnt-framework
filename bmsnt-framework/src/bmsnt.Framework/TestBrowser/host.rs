@@ -20,8 +20,10 @@ use crate::platform::window::Window;
 use crate::statistics::{FrameStats, Stage, WARMUP_MS};
 use crate::text::MAX_VERTS;
 
-use crate::dev::{Hover, LayoutConfig, RendererTarget, Scene, Scheduler, UiBuffers, UiLayer};
 use crate::graphics::primitives::Rect;
+use crate::test_browser::{
+    Hover, LayoutConfig, RendererTarget, Scene, Scheduler, UiBuffers, UiLayer,
+};
 
 const STATS_WINDOW_MS: u64 = 250;
 
@@ -133,7 +135,7 @@ pub struct GameHost {
     selected: Option<usize>,
     /// mirror of the transport state
     playing: bool,
-    screens: Vec<Box<dyn crate::dev::Scene>>,
+    screens: Vec<Box<dyn crate::test_browser::Scene>>,
     stats: FrameStats,
     /// seconds since app start; drives the test scenes
     t_start: Instant,
@@ -363,6 +365,10 @@ impl GameHost {
         let mut shot_done = false;
         let mut seeked_once = false;
         let mut flipped = false;
+        // the first window after start still carries the driver settling from the
+        // previous process (a mode switch in the harness): drop it, the same way
+        // a window carrying a scene activation is dropped
+        let mut skip_first_window = true;
 
         // One exit path: a frame-path failure is carried out of the loop, so
         // teardown always runs, and only then returned to the caller.
@@ -923,7 +929,11 @@ impl GameHost {
             // --- stats every STATS_WINDOW_MS (after warmup) ---
             let now = crate::platform::ticks_ms();
             if now - self.stats.window_start >= STATS_WINDOW_MS {
-                if now - start_ticks >= WARMUP_MS {
+                if skip_first_window {
+                    skip_first_window = false;
+                    self.stats.reset_window();
+                    self.stats.window_start = now;
+                } else if now - start_ticks >= WARMUP_MS {
                     let window_ms = now - self.stats.window_start;
                     let log0 = Instant::now();
                     self.stats.inline_jobs = self.scheduler.inline_count();
@@ -1163,7 +1173,8 @@ impl GameHost {
                 }
                 let running = matches!(
                     action,
-                    crate::dev::TransportAction::Play | crate::dev::TransportAction::Restart
+                    crate::test_browser::TransportAction::Play
+                        | crate::test_browser::TransportAction::Restart
                 );
                 self.playing = running;
                 self.ui.set_running(running);

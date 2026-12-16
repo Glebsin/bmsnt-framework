@@ -11,11 +11,11 @@
 use anyhow::Result;
 use std::path::Path;
 
-use bmsnt_framework::audio::mixer::Mixer;
-use bmsnt_framework::audio::pcm::{PcmRef, PcmTable};
-use bmsnt_framework::audio::playback::{Due, Now, Playback, Silence, Sink, State};
-use bmsnt_framework::audio::queue::{self, PlayError, StartCmd};
-use bmsnt_framework::bms::BmsSong;
+use crate::audio::mixer::Mixer;
+use crate::audio::pcm::{PcmRef, PcmTable};
+use crate::audio::playback::{Due, Now, Playback, Silence, Sink, State};
+use crate::audio::queue::{self, PlayError, StartCmd};
+use crate::bms::BmsSong;
 
 const RATE: u32 = 44_100;
 const BLOCK: u64 = 480;
@@ -43,7 +43,7 @@ impl Sink for OfflineSink<'_> {
             until_frame: due.until_frame,
             // the offline sink sits where `Engine` sits: the order key is the
             // event index the transport handed over
-            source_order: bmsnt_framework::audio::playback::source_order_of(due.event_index()),
+            source_order: crate::audio::playback::source_order_of(due.event_index()),
         })
     }
 
@@ -145,7 +145,7 @@ fn rms(values: &[f32]) -> f64 {
 
 /// `path` — chart, `at` — seek target in seconds, `window` — compared length.
 pub fn run(path: &Path, at: f64, window: f64) -> Result<()> {
-    let table = PcmTable::with_capacity(bmsnt_framework::audio::PCM_TABLE_CAPACITY);
+    let table = PcmTable::with_capacity(crate::audio::PCM_TABLE_CAPACITY);
     let song = BmsSong::load(path, &table)?;
     let target = (at * RATE as f64) as u64;
     let window_frames = (window * RATE as f64) as u64;
@@ -267,7 +267,7 @@ pub fn run(path: &Path, at: f64, window: f64) -> Result<()> {
 /// Does a seek while paused make any sound? Play to `pause_at`, pause, let the
 /// silence settle, seek to `target`, then mix a second and report the peak.
 pub fn pause_seek(path: &Path, pause_at: f64, target: f64) -> Result<()> {
-    let table = PcmTable::with_capacity(bmsnt_framework::audio::PCM_TABLE_CAPACITY);
+    let table = PcmTable::with_capacity(crate::audio::PCM_TABLE_CAPACITY);
     let song = BmsSong::load(path, &table)?;
     let (mut producer, consumer) = queue::channel();
     let mut mixer = Mixer::new(RATE, 2);

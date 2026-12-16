@@ -65,8 +65,8 @@ pub const COL_GAME_BG: Color = (0.0, 0.0, 0.0);
 pub const COL_BORDER: Color = (0.13, 0.13, 0.13);
 
 /// The palette's numbers as the host's plain configuration.
-pub fn layout_config() -> bmsnt_framework::dev::LayoutConfig {
-    bmsnt_framework::dev::LayoutConfig {
+pub fn layout_config() -> crate::test_browser::LayoutConfig {
+    crate::test_browser::LayoutConfig {
         design_w: DESIGN_W as f32,
         design_h: DESIGN_H as f32,
         sidebar_w: SIDEBAR_W as f32,

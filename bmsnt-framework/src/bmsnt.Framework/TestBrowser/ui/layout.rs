@@ -2,10 +2,10 @@
 //! view, all in design space (the geometry part of `osu.Framework.Testing
 //! .Drawables`).
 
-use bmsnt_framework::dev::{Hover, ListRow};
-use bmsnt_framework::graphics::primitives::Rect;
+use crate::graphics::primitives::Rect;
+use crate::test_browser::{Hover, ListRow};
 
-use crate::design_palette::*;
+use crate::test_browser::ui::palette::*;
 
 /// One-frame layout of all UI rects (pure design space, no scaling here).
 pub struct Layout {
