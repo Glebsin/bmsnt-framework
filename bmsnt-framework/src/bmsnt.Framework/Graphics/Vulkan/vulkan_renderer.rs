@@ -56,7 +56,9 @@ pub struct Renderer {
     shot_map: *mut c_void,
     shot_extent: vk::Extent2D,
     shot_pending: bool,
-    shot_ready: bool,
+    /// image whose command buffer carries the copy; `Some` means a screenshot
+    /// is waiting for that image's fence, not merely recorded
+    shot_img: Option<usize>,
     /// Tracy GPU timing (feature "profiling"); None = failed to initialize
     #[cfg(feature = "profiling")]
     gpu: Option<super::gpu_timing::GpuTiming>,
@@ -499,7 +501,7 @@ impl Renderer {
             shot_map: ptr::null_mut(),
             shot_extent: vk::Extent2D::default(),
             shot_pending: false,
-            shot_ready: false,
+            shot_img: None,
             #[cfg(feature = "profiling")]
             gpu,
         })
@@ -532,7 +534,7 @@ impl Renderer {
             shot_map: ptr::null_mut(),
             shot_extent: vk::Extent2D::default(),
             shot_pending: false,
-            shot_ready: false,
+            shot_img: None,
             #[cfg(feature = "profiling")]
             gpu: None,
         }
@@ -677,7 +679,7 @@ impl Renderer {
             Err(e) => {
                 crate::elog!("screenshot buffer unavailable: {e:#}; screenshots disabled");
                 self.shot_pending = false;
-                self.shot_ready = false;
+                self.shot_img = None;
             }
         }
         Ok(())
@@ -756,9 +758,19 @@ impl Renderer {
         }
     }
 
-    /// True after the pending screenshot has been copied out.
+    /// The image whose copy is still in flight, if a screenshot was recorded.
+    ///
+    /// `Some` is not "the bytes are there": the caller must wait this image's
+    /// fence before reading the buffer, otherwise it reads a partially written
+    /// one (that is exactly how the first row and the last row's tail came out
+    /// black: the buffer was read while the transfer was still running).
+    pub fn shot_source(&self) -> Option<usize> {
+        self.shot_img
+    }
+
+    /// True while a recorded screenshot still waits for its copy to finish.
     pub fn shot_ready(&self) -> bool {
-        self.shot_ready
+        self.shot_img.is_some()
     }
 
     /// True while a screenshot copy is still pending (not yet recorded).
@@ -775,10 +787,11 @@ impl Renderer {
     /// per-image fence that guarded the blit — so no `device_wait_idle` is
     /// needed here.
     pub unsafe fn take_shot(&mut self) -> Option<(Vec<u8>, u32, u32)> {
-        if !self.shot_ready || self.shot_map.is_null() {
+        let source = self.shot_img.take()?;
+        if self.shot_map.is_null() {
             return None;
         }
-        self.shot_ready = false;
+        debug_assert!(source < self.images.len(), "shot source image is gone");
         let w = self.shot_extent.width;
         let h = self.shot_extent.height;
         if w == 0 || h == 0 {
@@ -864,7 +877,7 @@ impl Renderer {
             device.free_memory(self.shot_mem, None);
             self.shot_buf = vk::Buffer::null();
             self.shot_pending = false;
-            self.shot_ready = false;
+            self.shot_img = None;
         }
     }
 
@@ -1230,7 +1243,8 @@ impl Renderer {
             && (img_idx as u32) < self.images.len() as u32
         {
             self.shot_pending = false;
-            self.shot_ready = true;
+            // recorded, not done: the transfer completes with this image's CB
+            self.shot_img = Some(img_idx as usize);
             let img = self.images[img_idx];
             let range = vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,

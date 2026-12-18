@@ -31,12 +31,19 @@ impl Layout {
             gw = gh * 16.0 / 9.0;
         }
         Self {
-            shot_btn: Rect::new(180.0, 11.0, 130.0, 30.0),
-            run_btn: Rect::new(SIDEBAR_W + 16.0, TOP_BAR_H + 76.0, ACTIONS_W - 32.0, ROW_H),
+            // where the title used to be, with equal margins to the bar's
+            // three edges: left = top = bottom = (bar - button) / 2
+            shot_btn: Rect::new(SHOT_BTN_MARGIN, SHOT_BTN_MARGIN, SHOT_BTN_W, SHOT_BTN_H),
+            run_btn: Rect::new(
+                SIDEBAR_W + PANEL_PAD,
+                ACTIONS_FIRST_BTN_Y,
+                ACTIONS_BTN_W,
+                ROW_H,
+            ),
             stop_btn: Rect::new(
-                SIDEBAR_W + 16.0,
-                TOP_BAR_H + 76.0 + ROW_H + 6.0,
-                ACTIONS_W - 32.0,
+                SIDEBAR_W + PANEL_PAD,
+                ACTIONS_FIRST_BTN_Y + ROW_H + ACTIONS_BTN_GAP,
+                ACTIONS_BTN_W,
                 ROW_H,
             ),
             game: Rect::new(
@@ -92,12 +99,12 @@ pub fn list_rows_into(
 ) {
     rows.clear();
     seen.clear();
-    let mut y = TOP_BAR_H + 10.0;
+    let mut y = ROW_FIRST_Y;
     for (i, &(_, folder)) in items.iter().enumerate() {
         if !seen.contains(&folder) {
             seen.push(folder);
             rows.push(ListRow {
-                rect: Rect::new(8.0, y, SIDEBAR_W - 16.0, ROW_H),
+                rect: Rect::new(ROW_HEADER_X, y, SIDEBAR_W - ROW_HEADER_X * 2.0, ROW_H),
                 folder: Some(folder),
                 test: None,
             });
@@ -107,7 +114,7 @@ pub fn list_rows_into(
             continue;
         }
         rows.push(ListRow {
-            rect: Rect::new(16.0, y, SIDEBAR_W - 32.0, ROW_H),
+            rect: Rect::new(ROW_ITEM_X, y, SIDEBAR_W - ROW_ITEM_X * 2.0, ROW_H),
             folder: None,
             test: Some(i),
         });

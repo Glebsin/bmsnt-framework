@@ -18,6 +18,7 @@ use bmsnt_framework::audio::pcm::PcmTable;
 use bmsnt_framework::bms::BmsSong;
 use bmsnt_framework::graphics::primitives::Rect;
 use bmsnt_framework::graphics::sprites::SpriteBatcher;
+use bmsnt_framework::graphics::testbrowser::icons::{self, Icon};
 use bmsnt_framework::input::InputCore;
 use bmsnt_framework::test_browser::Scene;
 use bmsnt_framework::text::Vertex;
@@ -111,6 +112,15 @@ pub struct AudioPlayerScreen {
     session: Option<Session>,
     table: Option<Arc<PcmTable>>,
     started: bool,
+    /// A chart is installed in the session. Re-entering the scene must not
+    /// reload it: a reload is also a start, and coming back from another scene
+    /// would begin playing a track the user had stopped.
+    has_chart: bool,
+    /// Transport intent: `true` from play/autoplay until pause or stop. The
+    /// play/pause plate follows THIS, not `Playback::state()`: a seek passes
+    /// through `Seeking`/`SeekingPaused`, and reading the state made the icon
+    /// blink on every jump while the sound kept playing.
+    playing: bool,
     /// every request gets a new generation; a result carrying another one is
     /// dropped before it can reach the feeder
     load_gen: u64,
@@ -158,6 +168,8 @@ impl AudioPlayerScreen {
             session: None,
             table: None,
             started: false,
+            has_chart: false,
+            playing: false,
             load_gen: 0,
             cancel: None,
             load_tx,
@@ -291,6 +303,7 @@ impl AudioPlayerScreen {
         let tx = self.load_tx.clone();
         let gen = self.load_gen;
         let path_buf = PathBuf::from(path);
+        bmsnt_framework::elog!("decode: start gen={gen} {}", path_buf.display());
         let spawned = std::thread::Builder::new()
             .name("bmsnt-decode".to_string())
             .spawn(move || {
@@ -300,6 +313,7 @@ impl AudioPlayerScreen {
                     Ok(Some(song)) => song.duration,
                     _ => 0.0,
                 };
+                bmsnt_framework::elog!("decode: done gen={gen}");
                 let _ = tx.send(LoadDone {
                     gen,
                     result,
@@ -319,6 +333,11 @@ impl AudioPlayerScreen {
     /// append-only table — that is dead weight, not a wrong chart.
     fn accept_load(&mut self, done: LoadDone) -> Option<BmsSong> {
         if done.gen != self.load_gen {
+            bmsnt_framework::elog!(
+                "load dropped as stale: gen {} vs current {}",
+                done.gen,
+                self.load_gen
+            );
             return None;
         }
         self.loading = false;
@@ -403,11 +422,53 @@ impl AudioPlayerScreen {
     }
 }
 
+/// Layout of the scene's game view, in design pixels.
+///
+/// Every offset is measured from the view's top-left corner unless its name says
+/// otherwise. They live here instead of at the call sites so a change is one
+/// number with a name, not a hunt for `+ 34.0` in three functions.
+mod metrics {
+    /// Inset of every line of text and of the transport row from the left edge.
+    pub const TEXT_X: f32 = 8.0;
+    /// The transport row and the button row are inset further, so the plates do
+    /// not touch the view's edge.
+    pub const ROW_X: f32 = 20.0;
+
+    /// Text block, top to bottom: title, hint, path, status.
+    pub const TITLE_Y: f32 = 34.0;
+    pub const HINT_Y: f32 = 58.0;
+    pub const PATH_Y: f32 = 82.0;
+    pub const STATUS_Y: f32 = 102.0;
+    /// Where the scrolling note log may start, below the status line.
+    pub const NOTES_TOP: f32 = 126.0;
+
+    /// Transport row, anchored to the bottom edge of the view.
+    pub const ROW_BOTTOM_INSET: f32 = 145.6;
+    /// Seek track, likewise.
+    pub const TRACK_BOTTOM_INSET: f32 = 69.6;
+    pub const TRACK_H: f32 = 30.0;
+    /// The time stamps sit under the track.
+    pub const STAMP_DY: f32 = 38.0;
+
+    /// The log block's own line height, and the gap it keeps to the row below it.
+    pub const LOG_LINE_H: f32 = 18.0;
+    pub const LOG_GAP: f32 = 24.0;
+
+    /// Usable text width: the view minus both insets, in 6 px glyphs.
+    pub const TEXT_INSET_TOTAL: f32 = 16.0;
+    pub const GLYPH_W: f32 = 6.0;
+    /// Width of the ".." marker that says the path's head was dropped.
+    pub const MARKER_W: f32 = 12.0;
+}
+
 /// One button of the transport row, in drawing order.
+///
+/// `PlayPause` is a single plate whose icon follows the transport state: a
+/// triangle when nothing runs, two bars while it does. It is also the button
+/// that loads the pasted chart when nothing is loaded yet.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transport {
-    Play,
-    Pause,
+    PlayPause,
     Stop,
     Forward1,
     Forward5,
@@ -416,9 +477,26 @@ enum Transport {
     Again,
 }
 
-const TRANSPORT: [Transport; 8] = [
-    Transport::Play,
-    Transport::Pause,
+impl Transport {
+    /// The glyph this plate shows, and its box. Pause is a state of the same
+    /// plate, so the toggle picks its icon here and nowhere else.
+    fn icon(self, playing: bool) -> (Icon, (f32, f32)) {
+        use icons::{FORWARD1_W, FORWARD5_W, GLYPH_H, PAUSE_W, PLAY_W, RESTART_W, STOP_W};
+        match self {
+            Transport::PlayPause if playing => (Icon::Pause, (PAUSE_W, GLYPH_H)),
+            Transport::PlayPause => (Icon::Play, (PLAY_W, GLYPH_H)),
+            Transport::Stop => (Icon::Stop, (STOP_W, GLYPH_H)),
+            Transport::Forward1 => (Icon::Forward1, (FORWARD1_W, GLYPH_H)),
+            Transport::Forward5 => (Icon::Forward5, (FORWARD5_W, GLYPH_H)),
+            Transport::Back1 => (Icon::Back1, (FORWARD1_W, GLYPH_H)),
+            Transport::Back5 => (Icon::Back5, (FORWARD5_W, GLYPH_H)),
+            Transport::Again => (Icon::Restart, (RESTART_W, GLYPH_H)),
+        }
+    }
+}
+
+const TRANSPORT: [Transport; 7] = [
+    Transport::PlayPause,
     Transport::Stop,
     Transport::Forward1,
     Transport::Forward5,
@@ -441,101 +519,6 @@ const PLAYED: (f32, f32, f32) = (
     0x72 as f32 / 255.0,
 );
 
-/// Right- or left-pointing triangle drawn as a run of vertical bars: the atlas
-/// carries no icon sprites and the font is a 5x7 bitmap.
-fn triangle(
-    sprites: &mut SpriteBatcher,
-    centre: (f32, f32),
-    size: (f32, f32),
-    right: bool,
-    color: (f32, f32, f32),
-    res: (f32, f32),
-) {
-    const STEPS: usize = 16;
-    let (cx, cy) = centre;
-    let (w, h) = size;
-    let step = w / STEPS as f32;
-    for i in 0..STEPS {
-        let t = i as f32 / STEPS as f32;
-        let bar = h * (1.0 - t * 0.96);
-        let x = if right {
-            cx - w * 0.5 + t * w
-        } else {
-            cx + w * 0.5 - (t + 1.0 / STEPS as f32) * w
-        };
-        sprites.solid(x, cy - bar * 0.5, step + 0.8, bar, color, res);
-    }
-}
-
-/// Two stacked chevrons: the "fast forward / rewind" glyph.
-fn chevrons(
-    sprites: &mut SpriteBatcher,
-    centre: (f32, f32),
-    size: (f32, f32),
-    right: bool,
-    color: (f32, f32, f32),
-    res: (f32, f32),
-) {
-    let (cx, cy) = centre;
-    let (w, h) = size;
-    let half = w * 0.5 - 1.0;
-    let dx = w * 0.28;
-    triangle(sprites, (cx - dx, cy), (half, h), right, color, res);
-    triangle(sprites, (cx + dx, cy), (half, h), right, color, res);
-}
-
-fn transport_icon(
-    sprites: &mut SpriteBatcher,
-    kind: Transport,
-    cx: f32,
-    cy: f32,
-    color: (f32, f32, f32),
-    res: (f32, f32),
-) {
-    match kind {
-        Transport::Play => triangle(sprites, (cx + 2.0, cy), (28.0, 30.0), true, color, res),
-        Transport::Pause => {
-            sprites.solid(cx - 11.0, cy - 12.5, 8.0, 25.0, color, res);
-            sprites.solid(cx + 3.0, cy - 12.5, 8.0, 25.0, color, res);
-        }
-        Transport::Stop => sprites.solid(cx - 15.0, cy - 15.0, 30.0, 30.0, color, res),
-        Transport::Forward1 => chevrons(sprites, (cx + 1.0, cy), (27.0, 26.0), true, color, res),
-        Transport::Forward5 => {
-            chevrons(sprites, (cx - 3.0, cy), (25.0, 26.0), true, color, res);
-            sprites.solid(cx + 13.0, cy - 12.0, 5.0, 24.0, color, res);
-        }
-        Transport::Back1 => chevrons(sprites, (cx - 1.0, cy), (27.0, 26.0), false, color, res),
-        Transport::Back5 => {
-            sprites.solid(cx - 18.0, cy - 12.0, 5.0, 24.0, color, res);
-            chevrons(sprites, (cx + 3.0, cy), (25.0, 26.0), false, color, res);
-        }
-        Transport::Again => {
-            // a ring with a gap at the top right and an arrow head in the gap:
-            // "play again from the top"
-            let r = 11.5_f32;
-            const DOTS: usize = 44;
-            for k in 0..DOTS {
-                let a = k as f32 / DOTS as f32 * std::f32::consts::TAU;
-                // leave room for the head at -45 degrees
-                let gap = (a - std::f32::consts::FRAC_PI_4 * 7.0).abs();
-                let gap = gap.min(std::f32::consts::TAU - gap);
-                if gap < 0.45 {
-                    continue;
-                }
-                sprites.solid(
-                    cx + r * a.cos() - 2.2,
-                    cy + r * a.sin() - 2.2,
-                    4.4,
-                    4.4,
-                    color,
-                    res,
-                );
-            }
-            triangle(sprites, (cx + 5.6, cy - 5.6), (8.0, 9.0), true, color, res);
-        }
-    }
-}
-
 impl AudioPlayerScreen {
     /// The transport plate under the cursor, in the geometry `draw` lays out.
     /// The signature and the picture read it from the same place, so the
@@ -543,7 +526,7 @@ impl AudioPlayerScreen {
     fn plate_at(&self, mx: f32, my: f32) -> Option<usize> {
         let view = self.last_view;
         let row_y = view.y + view.h - 145.6;
-        let btns_x = view.x + 20.0;
+        let btns_x = view.x + metrics::ROW_X;
         (0..TRANSPORT.len()).find(|i| {
             let plate = Rect {
                 x: btns_x + *i as f32 * PITCH,
@@ -591,6 +574,9 @@ impl Scene for AudioPlayerScreen {
         mix(quant_position(position));
         mix(duration.to_bits());
         mix(self.session.is_some() as u64);
+        // the play/pause plate is drawn from the intent, so a state change
+        // without a moving playhead (start, pause, stop) must reopen the frame
+        mix(self.playing as u64);
         // the path and status lines are drawn now, so typing or a new message
         // is a visible change and must re-open the frame
         mix(self.path.len() as u64);
@@ -618,7 +604,13 @@ impl Scene for AudioPlayerScreen {
     fn activate(&mut self) {
         // the engine is opened here, once per scene, and reused by every later
         // load in the same session
-        if self.ensure_engine() && !self.path.trim().is_empty() {
+        if !self.ensure_engine() {
+            return;
+        }
+        // a chart that is already loaded stays exactly where it was left: only a
+        // scene without one loads here. Loading is also a start, so reloading on
+        // every re-entry made a stopped track resume by itself a moment later.
+        if !self.has_chart && !self.path.trim().is_empty() {
             self.load();
         }
     }
@@ -644,18 +636,25 @@ impl Scene for AudioPlayerScreen {
                 );
             }
             if let Some(song) = accepted {
+                if std::env::var_os("BMSNT_FEEDER_LOG").is_some() {
+                    bmsnt_framework::elog!(
+                        "install: session={} path={}",
+                        self.session.is_some(),
+                        song.path.display()
+                    );
+                }
                 if let Some(session) = self.session.as_ref() {
                     session.feeder.load(song);
-                    // `BMSNT_AUTOPLAY=1` starts the chart as soon as it is
-                    // installed, so a Test Browser run can be scripted instead
-                    // of waiting for someone to press Enter
-                    if std::env::var("BMSNT_AUTOPLAY").is_ok() {
-                        let t_play = std::time::Instant::now();
-                        session.feeder.play();
-                        let play_us = t_play.elapsed().as_micros();
-                        if play_us > 50_000 {
-                            bmsnt_framework::elog!("tick slow: feeder.play {play_us} us");
-                        }
+                    self.has_chart = true;
+                    // a chart that finished loading starts: pressing Enter (or
+                    // PLAY on an empty field) is one action, not "load, then
+                    // remember to press play"
+                    let t_play = std::time::Instant::now();
+                    session.feeder.play();
+                    self.playing = true;
+                    let play_us = t_play.elapsed().as_micros();
+                    if play_us > 50_000 {
+                        bmsnt_framework::elog!("tick slow: feeder.play {play_us} us");
                     }
                 }
             }
@@ -682,6 +681,9 @@ impl Scene for AudioPlayerScreen {
         if let Some(session) = self.session.as_mut() {
             session.feeder.cut();
         }
+        // `cut` stops the transport, so the intent must stop too: the plate was
+        // left showing "pause" over a track that is no longer running
+        self.playing = false;
     }
 
     #[hotpath::measure]
@@ -703,12 +705,12 @@ impl Scene for AudioPlayerScreen {
         self.last_s = s;
         let plate_hover = self.plate_at(mx, my);
 
-        let x = view.x + 8.0;
+        let x = view.x + metrics::TEXT_X;
         bmsnt_framework::text::build_text_into(
             text,
             "AUDIO PLAYER",
             x,
-            view.y + 34.0,
+            view.y + metrics::TITLE_Y,
             2.0,
             res.0,
             res.1,
@@ -718,7 +720,7 @@ impl Scene for AudioPlayerScreen {
             text,
             "Ctrl+V paste path \u{b7} Enter load+play \u{b7} arrows seek 1s \u{b7} Shift+arrows seek 5s",
             x,
-            view.y + 58.0,
+            view.y + metrics::HINT_Y,
             1.0,
             res.0,
             res.1,
@@ -729,7 +731,8 @@ impl Scene for AudioPlayerScreen {
         // input this scene has, so without them a keystroke changes nothing on
         // screen. Both are clipped to the view and keep their tail, so the file
         // name stays visible; a leading ".." says the head was dropped
-        let width_chars = ((view.w - 16.0) / 6.0).max(0.0) as usize;
+        let width_chars =
+            ((view.w - metrics::TEXT_INSET_TOTAL) / metrics::GLYPH_W).max(0.0) as usize;
         let (tail, cut) = Self::tail_that_fits(&self.path, width_chars);
         let mut fx = x;
         if Self::shows_marker(width_chars, cut) {
@@ -737,19 +740,19 @@ impl Scene for AudioPlayerScreen {
                 text,
                 "..",
                 fx,
-                view.y + 82.0,
+                view.y + metrics::PATH_Y,
                 1.0,
                 res.0,
                 res.1,
                 (0.78, 0.78, 0.80),
             );
-            fx += 12.0;
+            fx += metrics::MARKER_W;
         }
         bmsnt_framework::text::build_text_into(
             text,
             tail,
             fx,
-            view.y + 82.0,
+            view.y + metrics::PATH_Y,
             1.0,
             res.0,
             res.1,
@@ -821,9 +824,9 @@ impl Scene for AudioPlayerScreen {
             ];
             // anchored just above the transport row and clamped under the status
             // line, so the block can never collide with either of them
-            let row_top = view.y + view.h - 145.6;
-            let height = lines.len() as f32 * 18.0;
-            let mut y = (row_top - 24.0 - height).max(view.y + 126.0);
+            let row_top = view.y + view.h - metrics::ROW_BOTTOM_INSET;
+            let height = lines.len() as f32 * metrics::LOG_LINE_H;
+            let mut y = (row_top - metrics::LOG_GAP - height).max(view.y + metrics::NOTES_TOP);
             for line in &lines {
                 bmsnt_framework::text::build_text_into(
                     text,
@@ -835,7 +838,7 @@ impl Scene for AudioPlayerScreen {
                     res.1,
                     (0.62, 0.72, 0.62),
                 );
-                y += 18.0;
+                y += metrics::LOG_LINE_H;
             }
         }
 
@@ -846,19 +849,19 @@ impl Scene for AudioPlayerScreen {
                 text,
                 "..",
                 sx,
-                view.y + 102.0,
+                view.y + metrics::STATUS_Y,
                 1.0,
                 res.0,
                 res.1,
                 (0.60, 0.60, 0.62),
             );
-            sx += 12.0;
+            sx += metrics::MARKER_W;
         }
         bmsnt_framework::text::build_text_into(
             text,
             status_line,
             sx,
-            view.y + 102.0,
+            view.y + metrics::STATUS_Y,
             1.0,
             res.0,
             res.1,
@@ -866,15 +869,18 @@ impl Scene for AudioPlayerScreen {
         );
 
         // button row sits 173 px above the bottom edge, 20 px in from the left
-        let row_y = view.y + view.h - 145.6;
-        let btns_x = view.x + 20.0;
-        let bar_y = view.y + view.h - 69.6;
-        let track_w = (view.w - 40.0).max(32.0);
+        let row_y = view.y + view.h - metrics::ROW_BOTTOM_INSET;
+        let btns_x = view.x + metrics::ROW_X;
+        let bar_y = view.y + view.h - metrics::TRACK_BOTTOM_INSET;
+        let track_w = (view.w - metrics::ROW_X * 2.0).max(32.0);
 
+        // the toggle's icon follows the transport, so the state is read here,
+        // once per frame, next to the position it belongs with
         let (position, duration) = match self.session.as_ref() {
             Some(session) => (session.position(), session.duration.max(0.001)),
             None => (0.0, 1.0),
         };
+        let playing = self.playing;
 
         let mut action: Option<Transport> = None;
         for (i, kind) in TRANSPORT.iter().enumerate() {
@@ -888,11 +894,12 @@ impl Scene for AudioPlayerScreen {
                 if hovered { PLATE_HOVER } else { PLATE },
                 res,
             );
-            transport_icon(
+            let (icon, size) = kind.icon(playing);
+            icons::draw(
                 sprites,
-                *kind,
-                bx + BUTTON * 0.5,
-                row_y + BUTTON * 0.5,
+                icon,
+                (bx + BUTTON * 0.5, row_y + BUTTON * 0.5),
+                size,
                 ICON,
                 res,
             );
@@ -904,12 +911,12 @@ impl Scene for AudioPlayerScreen {
         // seek track under the row: one flat #333333 slab, 30 px tall, the
         // whole width between the 20 px margins — the playhead is the time
         // stamp below, the slab itself only answers clicks
-        sprites.solid(btns_x, bar_y, track_w, 30.0, TRACK, res);
+        sprites.solid(btns_x, bar_y, track_w, metrics::TRACK_H, TRACK, res);
         // the elapsed part is the accent: it reaches the far edge when the chart
         // has played out, and the transport parks there instead of running on
         let progress = ((position / duration).clamp(0.0, 1.0) as f32) * track_w;
         if progress > 0.0 {
-            sprites.solid(btns_x, bar_y, progress, 30.0, PLAYED, res);
+            sprites.solid(btns_x, bar_y, progress, metrics::TRACK_H, PLAYED, res);
         }
         if clicked
             && inside(
@@ -917,7 +924,7 @@ impl Scene for AudioPlayerScreen {
                     x: btns_x,
                     y: bar_y,
                     w: track_w,
-                    h: 30.0,
+                    h: metrics::TRACK_H,
                 },
                 mx,
                 my,
@@ -939,7 +946,7 @@ impl Scene for AudioPlayerScreen {
             text,
             stamp(&mut position_buf, position),
             btns_x,
-            bar_y + 38.0,
+            bar_y + metrics::STAMP_DY,
             STAMP_SCALE,
             res.0,
             res.1,
@@ -952,7 +959,7 @@ impl Scene for AudioPlayerScreen {
             text,
             total,
             btns_x + track_w - w_total,
-            bar_y + 38.0,
+            bar_y + metrics::STAMP_DY,
             STAMP_SCALE,
             res.0,
             res.1,
@@ -963,7 +970,7 @@ impl Scene for AudioPlayerScreen {
             if self.session.is_none() {
                 // PLAY on an empty field loads the pasted chart and starts it,
                 // so Ctrl+V followed by PLAY behaves like Enter
-                if kind == Transport::Play {
+                if kind == Transport::PlayPause {
                     self.load();
                 }
             } else if let Some(session) = self.session.as_mut() {
@@ -971,13 +978,26 @@ impl Scene for AudioPlayerScreen {
                 let here = session.position();
                 let duration = session.duration;
                 match kind {
-                    // PLAY continues the track; it never restarts it and does
-                    // nothing at all while the track is already running
-                    Transport::Play => session.feeder.play(),
-                    Transport::Pause => session.feeder.pause(),
-                    Transport::Stop => session.feeder.stop(),
+                    // the toggle: pause what runs, continue what is paused; it
+                    // never restarts the track (play-again is its own button)
+                    Transport::PlayPause => {
+                        if self.playing {
+                            session.feeder.pause();
+                            self.playing = false;
+                        } else {
+                            session.feeder.play();
+                            self.playing = true;
+                        }
+                    }
+                    Transport::Stop => {
+                        session.feeder.stop();
+                        self.playing = false;
+                    }
                     // PLAY AGAIN is the one action that really rewinds to 0
-                    Transport::Again => session.feeder.restart(),
+                    Transport::Again => {
+                        session.feeder.restart();
+                        self.playing = true;
+                    }
                     Transport::Forward1
                     | Transport::Forward5
                     | Transport::Back1

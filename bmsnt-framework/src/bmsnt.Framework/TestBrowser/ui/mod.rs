@@ -18,6 +18,12 @@ use crate::text::build_text_into;
 
 use crate::test_browser::ui::palette::*;
 
+/// Width of a text run in design pixels, from the font's advance at the UI's
+/// scale: the label-width arithmetic reads as prose instead of `len() * 12`.
+fn label_w(text: &str) -> f32 {
+    text.len() as f32 * GLYPH_ADVANCE
+}
+
 /// Draw the whole UI: background, panels, buttons and text. The rows must be
 /// laid out into `buffers` before the call; `hover` is what the cursor is over,
 /// `res` the framebuffer size, `status` the
@@ -178,32 +184,26 @@ pub fn draw(
     }
 
     // --- text ---
-    build_text_into(
-        verts,
-        "TEST BROWSER",
-        20.0,
-        16.0,
-        2.0,
-        res.0,
-        res.1,
-        COL_TEXT,
-    );
+    // no title on the left: the screenshot button takes that space, so the bar
+    // carries no words that are not an action
     build_text_into(
         verts,
         "SCREENSHOT",
-        layout.shot_btn.x + (layout.shot_btn.w - "SCREENSHOT".len() as f32 * 12.0) / 2.0,
-        layout.shot_btn.y + 8.0,
+        layout.shot_btn.x + (layout.shot_btn.w - label_w("SCREENSHOT")) * 0.5 + LABEL_NUDGE,
+        layout.shot_btn.y + (layout.shot_btn.h - LABEL_H) * 0.5 + LABEL_NUDGE,
         2.0,
         res.0,
         res.1,
         if btn_hover { COL_TEXT } else { COL_TEXT_DIM },
     );
-    let status_w = status.len() as f32 * 12.0;
+    let status_w = label_w(status);
+    // 3 px lower than the button's label: the digits sit on the bar's visual
+    // centre, which the fixed 16 px baseline did not reach
     build_text_into(
         verts,
         status,
-        DESIGN_W - status_w - 24.0,
-        16.0,
+        DESIGN_W - status_w - STATUS_RIGHT_PAD,
+        19.0,
         2.0,
         res.0,
         res.1,
@@ -218,9 +218,9 @@ pub fn draw(
             build_text_into(
                 verts,
                 folder,
-                r.x + 14.0,
-                r.y + 11.0,
-                2.0,
+                r.x + ROW_TEXT_DX,
+                r.y + ROW_TEXT_DY,
+                TEXT_SCALE,
                 res.0,
                 res.1,
                 COL_TEXT,
@@ -229,8 +229,8 @@ pub fn draw(
             build_text_into(
                 verts,
                 if expanded { "-" } else { "+" },
-                r.x + r.w - 24.0,
-                r.y + 11.0,
+                r.x + r.w - ROW_MARKER_DX,
+                r.y + ROW_TEXT_DY,
                 2.0,
                 res.0,
                 res.1,
@@ -242,9 +242,9 @@ pub fn draw(
             build_text_into(
                 verts,
                 items[i].0,
-                r.x + 14.0,
-                r.y + 11.0,
-                2.0,
+                r.x + ROW_TEXT_DX,
+                r.y + ROW_TEXT_DY,
+                TEXT_SCALE,
                 res.0,
                 res.1,
                 if sel { COL_TEXT } else { COL_TEXT_DIM },
@@ -256,8 +256,8 @@ pub fn draw(
     build_text_into(
         verts,
         "ACTIONS",
-        SIDEBAR_W + 16.0,
-        TOP_BAR_H + 18.0,
+        SIDEBAR_W + PANEL_PAD,
+        ACTIONS_TITLE_Y,
         2.0,
         res.0,
         res.1,
@@ -268,8 +268,8 @@ pub fn draw(
             build_text_into(
                 verts,
                 items[test].0,
-                SIDEBAR_W + 16.0,
-                TOP_BAR_H + 44.0,
+                SIDEBAR_W + PANEL_PAD,
+                ACTIONS_NAME_Y,
                 2.0,
                 res.0,
                 res.1,
@@ -278,8 +278,8 @@ pub fn draw(
             build_text_into(
                 verts,
                 "RUN",
-                layout.run_btn.x + (layout.run_btn.w - 3.0 * 12.0) / 2.0,
-                layout.run_btn.y + 11.0,
+                layout.run_btn.x + (layout.run_btn.w - label_w("RUN")) * 0.5,
+                layout.run_btn.y + ROW_TEXT_DY,
                 2.0,
                 res.0,
                 res.1,
@@ -288,8 +288,8 @@ pub fn draw(
             build_text_into(
                 verts,
                 "STOP",
-                layout.stop_btn.x + (layout.stop_btn.w - 4.0 * 12.0) / 2.0,
-                layout.stop_btn.y + 11.0,
+                layout.stop_btn.x + (layout.stop_btn.w - label_w("STOP")) * 0.5,
+                layout.stop_btn.y + ROW_TEXT_DY,
                 2.0,
                 res.0,
                 res.1,
@@ -300,8 +300,8 @@ pub fn draw(
         build_text_into(
             verts,
             "SELECT A TEST",
-            SIDEBAR_W + 16.0,
-            TOP_BAR_H + 44.0,
+            SIDEBAR_W + PANEL_PAD,
+            ACTIONS_NAME_Y,
             2.0,
             res.0,
             res.1,
@@ -324,8 +324,8 @@ pub fn draw(
         build_text_into(
             verts,
             caption,
-            g.x + 8.0,
-            g.y + 8.0,
+            g.x + CAPTION_INSET,
+            g.y + CAPTION_INSET,
             2.0,
             res.0,
             res.1,
@@ -517,6 +517,14 @@ impl crate::test_browser::UiLayer for BrowserUi {
 
     fn select(&mut self, scene: Option<usize>) {
         self.state.selected_test = scene;
+        // the selected row must be visible: a restored or clicked scene lives
+        // in a folder group, and leaving that group collapsed hides the
+        // highlight entirely (the row is simply not drawn)
+        if let Some(folder) = scene.and_then(|i| self.items.get(i)).map(|it| it.1) {
+            if !self.state.expanded_folders.contains(&folder) {
+                self.state.expanded_folders.push(folder);
+            }
+        }
     }
 
     fn set_running(&mut self, running: bool) {

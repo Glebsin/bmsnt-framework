@@ -209,6 +209,11 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>, shared: Arc<Shared>) {
     let mut playback = Playback::new(rate);
     playback.set_period(engine.info.period_frames as u64);
     let mut length_frames = 0u64;
+    let trace = std::env::var_os("BMSNT_FEEDER_LOG").is_some();
+    let mut loads = 0u64;
+    if trace {
+        crate::elog!("feeder: playback at {:p}", &playback);
+    }
     let mut log_at = std::time::Instant::now();
     // the chart ran out and the transport is parked on its last frame
     let mut ended = false;
@@ -235,6 +240,17 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>, shared: Arc<Shared>) {
                             // precomputed at decode time: repeating the walk
                             // here would stall the feeder for the same ~0.5 s
                             length_frames = (song.duration * rate as f64) as u64;
+                            loads += 1;
+                            if trace {
+                                crate::elog!(
+                                    "feeder load #{loads}: playback at {:p} duration={:.3}s length={} events={} rate={}",
+                                    &playback,
+                                    song.duration,
+                                    length_frames,
+                                    playback.event_count(),
+                                    rate
+                                );
+                            }
                             shared.length.store(length_frames, Ordering::Relaxed);
                             playback.start(now);
                         }
@@ -249,13 +265,37 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>, shared: Arc<Shared>) {
                             }
                         }
                         Cmd::Pause => {
+                            if trace {
+                                crate::elog!(
+                                    "cmd Pause: playback at {:p} events={} state={:?}",
+                                    &playback,
+                                    playback.event_count(),
+                                    playback.state()
+                                );
+                            }
                             playback.pause(&mut engine, now);
                         }
                         Cmd::Stop => {
+                            if trace {
+                                crate::elog!(
+                                    "cmd Stop: playback at {:p} events={} state={:?}",
+                                    &playback,
+                                    playback.event_count(),
+                                    playback.state()
+                                );
+                            }
                             ended = false;
                             playback.stop(&mut engine, now);
                         }
                         Cmd::Cut => {
+                            if trace {
+                                crate::elog!(
+                                    "cmd Cut: playback at {:p} events={} state={:?}",
+                                    &playback,
+                                    playback.event_count(),
+                                    playback.state()
+                                );
+                            }
                             playback.stop_now(&mut engine, now);
                         }
                         Cmd::Seek(frame) => {
@@ -268,6 +308,14 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>, shared: Arc<Shared>) {
                             playback.seek(&mut engine, now, target);
                         }
                         Cmd::Restart => {
+                            if trace {
+                                crate::elog!(
+                                    "cmd Restart: playback at {:p} events={} state={:?}",
+                                    &playback,
+                                    playback.event_count(),
+                                    playback.state()
+                                );
+                            }
                             // replay starts from silence: the samples that were
                             // still sounding are cut, not left to run out over
                             // the first bars
@@ -321,9 +369,14 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>, shared: Arc<Shared>) {
             if let Some(stats) = engine.stats() {
                 let snap = stats.snapshot();
                 crate::elog_rt!(
-                    "live: t {:.2}s state {:?} | mixer applied {} started {} deferred {} stolen {} rejected {} (no_pcm {} no_voice {}) late {} err {}f backlog {} active {} long {} pending peak {} overflow {} | playback queued {} deferred {} late {} lost {} remaining {} carried {} | blocks {} free min {} max {} avg {:.1}",
+                    "live[p={:p} loads={loads}] t {:.2}s origin {} state {:?} len {} played {} events {} | mixer applied {} started {} deferred {} stolen {} rejected {} (no_pcm {} no_voice {}) late {} err {}f backlog {} active {} long {} pending peak {} overflow {} | playback queued {} deferred {} late {} lost {} remaining {} carried {} | blocks {} free min {} max {} avg {:.1}",
+                    &playback,
                     playback.chart_seconds(snap.played),
+                    playback.origin(),
                     state_code(playback.state()),
+                    length_frames,
+                    snap.played,
+                    playback.event_count(),
                     stats.voices_applied.load(Ordering::Relaxed),
                     stats.voices_started.load(Ordering::Relaxed),
                     stats.voices_deferred.load(Ordering::Relaxed),

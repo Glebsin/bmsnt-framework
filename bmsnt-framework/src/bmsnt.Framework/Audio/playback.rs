@@ -219,6 +219,13 @@ pub struct Playback {
     state: State,
     /// played frame where chart time is 0
     chart_origin: i64,
+    /// One cold-start re-anchor is allowed per start: the first pump can arrive
+    /// after the audio thread already played the pre-roll out. It must NOT keep
+    /// firing while the cursor has not moved yet — a chart whose first event is
+    /// still in the future re-anchored on every tick, which pushed that event
+    /// forward forever: the transport read as playing, chart time stayed at
+    /// `-preroll` and not one note was ever queued.
+    cold_reanchor: bool,
     /// chart frame playback resumes from after a pause
     paused_frame: u64,
     /// lowest frame this transport may report: a continuation is anchored with
@@ -252,6 +259,7 @@ impl Playback {
             next: 0,
             state: State::Stopped,
             chart_origin: 0,
+            cold_reanchor: false,
             paused_frame: 0,
             floor: None,
             sample_rate,
@@ -337,6 +345,11 @@ impl Playback {
     /// Chart position in frames; negative before chart time 0. A transport that
     /// is not playing reports the frame it was parked on: the device clock keeps
     /// running, the chart does not.
+    /// Where chart time 0 sits on the device clock, for diagnostics.
+    pub fn origin(&self) -> i64 {
+        self.chart_origin
+    }
+
     pub fn chart_frame(&self, played: u64) -> i64 {
         match self.state {
             // `stop` rewinds: the transport stands on chart time 0 until it is
@@ -404,6 +417,7 @@ impl Playback {
         self.paused_frame = 0;
         self.stats = PlaybackStats::default();
         self.chart_origin = now.played as i64 + self.preroll_frames(now) as i64;
+        self.cold_reanchor = true;
         self.floor = None;
         self.state = State::Playing;
     }
@@ -735,10 +749,13 @@ impl Playback {
         // the write head, so the opening events land a lead-in late. While not a
         // single command has been queued, re-anchor chart time 0 on the current
         // clock — only forward, so nothing already placed moves.
-        if self.state == State::Playing && self.next == 0 && self.stats.queued == 0 {
-            let desired = now.played as i64 + self.continue_lead_frames(now) as i64;
-            if desired > self.chart_origin {
-                self.chart_origin = desired;
+        if self.cold_reanchor {
+            self.cold_reanchor = false;
+            if self.state == State::Playing && self.stats.queued == 0 {
+                let desired = now.played as i64 + self.continue_lead_frames(now) as i64;
+                if desired > self.chart_origin {
+                    self.chart_origin = desired;
+                }
             }
         }
         if let Some(target) = self.carry.take() {

@@ -919,6 +919,32 @@ impl SpriteBatcher {
         self.sprite(x, y, w, h, WHITE_UV, (color.0, color.1, color.2, 1.0), res);
     }
 
+    /// Solid rectangle with explicit alpha.
+    ///
+    /// The pipeline blends straight alpha, so a partially covered pixel can be
+    /// drawn as one: a CPU rasteriser only has to hand over its coverage instead
+    /// of supersampling into a texture.
+    pub fn solid_alpha(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: (f32, f32, f32),
+        alpha: f32,
+        res: (f32, f32),
+    ) {
+        self.sprite(
+            x,
+            y,
+            w,
+            h,
+            WHITE_UV,
+            (color.0, color.1, color.2, alpha.clamp(0.0, 1.0)),
+            res,
+        );
+    }
+
     /// Rounded rectangle; `radius_idx` selects a pre-baked corner radius.
     pub fn rounded(
         &mut self,

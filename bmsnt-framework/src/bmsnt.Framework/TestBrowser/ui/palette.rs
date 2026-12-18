@@ -13,6 +13,52 @@ pub const SIDEBAR_W: f32 = 240.0;
 pub const ACTIONS_W: f32 = 220.0;
 pub const ROW_H: f32 = 38.0;
 
+// --- geometry, all in design pixels -----------------------------------------
+// Every size and offset the UI uses lives here: one place to change a number,
+// and a name instead of a literal at the call site.
+
+/// Screenshot plate in the top bar.
+pub const SHOT_BTN_W: f32 = 130.0;
+pub const SHOT_BTN_H: f32 = 30.0;
+/// Its margin to the bar's edges: equal on the left, top and bottom.
+pub const SHOT_BTN_MARGIN: f32 = (TOP_BAR_H - SHOT_BTN_H) * 0.5;
+
+/// Text metrics: the font is 6 px per glyph, drawn at this scale.
+pub const TEXT_SCALE: f32 = 2.0;
+pub const GLYPH_ADVANCE: f32 = 6.0 * TEXT_SCALE;
+
+/// Inset of the actions panel's contents from its own edge.
+pub const PANEL_PAD: f32 = 16.0;
+/// Where the first transport button starts, measured from the bar.
+pub const ACTIONS_FIRST_BTN_Y: f32 = TOP_BAR_H + 76.0;
+/// Gap between the two action buttons.
+pub const ACTIONS_BTN_GAP: f32 = 6.0;
+pub const ACTIONS_BTN_W: f32 = ACTIONS_W - PANEL_PAD * 2.0;
+
+/// Sidebar rows: the group header starts at the panel edge inset by this, a test
+/// row is inset by twice as much, so the two levels read as a hierarchy.
+pub const ROW_HEADER_X: f32 = 8.0;
+pub const ROW_ITEM_X: f32 = 16.0;
+/// First row's top, measured from the bar.
+pub const ROW_FIRST_Y: f32 = TOP_BAR_H + 10.0;
+/// Label inset inside a row, and its baseline offset.
+pub const ROW_TEXT_DX: f32 = 14.0;
+pub const ROW_TEXT_DY: f32 = 11.0;
+/// The status line's distance from the right edge of the bar.
+pub const STATUS_RIGHT_PAD: f32 = 24.0;
+/// The game view caption's inset from the view's corner.
+pub const CAPTION_INSET: f32 = 8.0;
+/// One pixel: a centred bitmap label sits a little high in its box.
+pub const LABEL_NUDGE: f32 = 1.0;
+/// Cap height of a label at [`TEXT_SCALE`].
+pub const LABEL_H: f32 = 16.0;
+/// Top of the "ACTIONS" caption and of the selected scene's name.
+pub const ACTIONS_TITLE_Y: f32 = TOP_BAR_H + 18.0;
+pub const ACTIONS_NAME_Y: f32 = TOP_BAR_H + 44.0;
+
+/// The +/- collapse marker, measured back from the row's right edge.
+pub const ROW_MARKER_DX: f32 = 24.0;
+
 /// palette (hex values from the spec)
 pub type Color = (f32, f32, f32);
 

@@ -776,6 +776,26 @@ impl BmsSong {
         // the schedule is built once, in chart order, so the position in `out` is
         // the stable order the mixer will sort by
         let mut source_order = 0u64;
+        // diagnostic: when a chart parses but schedules nothing, the cause is
+        // always this key lookup — print what it compares
+        let trace = std::env::var_os("BMSNT_SCHEDULE_LOG").is_some();
+        if trace {
+            crate::elog!(
+                "schedule: base62={} events={} cache={}",
+                self.chart.base62,
+                self.chart.events.len(),
+                self.cache.len()
+            );
+            for event in self.chart.events.iter().take(5) {
+                let key = sound_key(event.sound, self.chart.base62);
+                crate::elog!(
+                    "schedule: event sound={} key={:?} in_cache={}",
+                    event.sound,
+                    key,
+                    self.cache.get(&key).is_some()
+                );
+            }
+        }
         for event in &self.chart.events {
             let Some(sound) = self.cache.get(&sound_key(event.sound, self.chart.base62)) else {
                 continue;

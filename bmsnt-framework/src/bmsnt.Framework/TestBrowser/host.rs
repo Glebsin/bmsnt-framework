@@ -316,6 +316,13 @@ impl GameHost {
         // BMSNT_FLIP_AT=<secs>: recreate the swapchain once at that time. This
         // is the reproducible form of an Alt+Tab (present -> OUT_OF_DATE), and
         // it measures the recreation the same way every run.
+        // BMSNT_SWITCH_AT=<secs>: leave the active scene and come back to it a
+        // moment later. Leaving a scene is otherwise only reachable with a
+        // mouse, and the leave/return path is exactly where the transport state
+        // and the UI intent drifted apart twice.
+        let switch_at: Option<u64> = std::env::var("BMSNT_SWITCH_AT")
+            .ok()
+            .and_then(|s| s.parse().ok());
         let flip_at: Option<u64> = std::env::var("BMSNT_FLIP_AT")
             .ok()
             .and_then(|s| s.parse().ok());
@@ -372,6 +379,8 @@ impl GameHost {
         let mut shot_done = false;
         let mut seeked_once = false;
         let mut flipped = false;
+        let mut switched: Option<usize> = None;
+        let mut switch_back_at: Option<u64> = None;
         // the first window after start still carries the driver settling from the
         // previous process (a mode switch in the harness): drop it, the same way
         // a window carrying a scene activation is dropped
@@ -917,7 +926,12 @@ impl GameHost {
             // idle and its bytes can be taken with one memcpy. Encoding and the
             // file write go to the scheduler: at 6 000 fps even 1 ms here is six
             // frames of budget.
-            if self.renderer.shot_ready() {
+            if let Some(source) = self.renderer.shot_source() {
+                // the copy completes with that image's command buffer: wait its
+                // fence before touching the buffer, or the read races the DMA
+                if let Err(e) = self.renderer.ensure_image_idle(self.ctx.device(), source) {
+                    crate::elog!("screenshot: wait for image {source} failed: {e:#}");
+                }
                 if let Some((buf, w, h)) = self.renderer.take_shot() {
                     let path = frame_try!(screenshot_path());
                     let path = path.to_string_lossy().into_owned();
@@ -967,6 +981,23 @@ impl GameHost {
                 } else {
                     self.stats.reset_window();
                     self.stats.window_start = now;
+                }
+            }
+
+            // diagnostics: leave the scene and return after 2 s (BMSNT_SWITCH_AT)
+            if let Some(at) = switch_at {
+                let t = (now - start_ticks) / 1000;
+                if switched.is_none() && switch_back_at.is_none() && t >= at {
+                    switched = self.selected;
+                    crate::elog!("switch: leaving scene {:?} at {}s", switched, at);
+                    self.select(None);
+                    switch_back_at = Some(t + 2);
+                } else if let (Some(_), Some(back)) = (switched, switch_back_at) {
+                    if t >= back {
+                        crate::elog!("switch: returning to scene {:?}", switched);
+                        self.select(switched);
+                        switch_back_at = None;
+                    }
                 }
             }
 

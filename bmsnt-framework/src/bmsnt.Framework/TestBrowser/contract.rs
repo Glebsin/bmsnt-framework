@@ -156,18 +156,6 @@ impl LayoutConfig {
     }
 }
 
-impl Default for LayoutConfig {
-    fn default() -> Self {
-        Self {
-            design_w: 1920.0,
-            design_h: 1080.0,
-            sidebar_w: 240.0,
-            top_bar_h: 48.0,
-            actions_w: 160.0,
-        }
-    }
-}
-
 /// Where the host presents to. The application reads the environment and hands
 /// the value over; the host never looks at env flags to learn its target.
 ///
