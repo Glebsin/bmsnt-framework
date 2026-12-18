@@ -27,8 +27,9 @@
 //!
 //! * [`channel`] returns exactly one `Producer` and one `Consumer`; neither is
 //!   `Clone`, so a second producer cannot be made;
-//! * both ends are `Send` but deliberately **`!Sync`** (`PhantomData<Cell<()>>`),
-//!   so a shared reference to either cannot cross a thread boundary;
+//! * the consumer end is `Send` but deliberately **`!Sync`**
+//!   (`PhantomData<Cell<()>>`), so a shared reference to it cannot cross a
+//!   thread boundary;
 //! * `Producer::try_push` takes `&mut self`, so even on one thread two pushes
 //!   can never interleave;
 //! * `Producer` is `!Send` too (`PhantomData<*mut ()>`), so it cannot even be
@@ -265,7 +266,8 @@ impl Producer {
     /// Queue `StopAll` **into the command ring**, so it is ordered with the
     /// starts around it: everything queued before it is silenced, everything
     /// queued after it survives. The transport uses this as a pause barrier —
-    /// unlike [`Control`], which is idempotent state applied after the drain and
+    /// unlike the stop channel ([`control_channel`], [`StopProducer`]), which
+    /// carries idempotent state applied after the drain and
     /// therefore cannot separate "before" from "after" within one block.
     pub fn push_silence(&mut self, event_id: u64) -> Result<(), PlayError> {
         if !self.has_room() {
@@ -338,7 +340,7 @@ impl Consumer {
         matches!(self.ring.peek(), Some(Cmd::Start(_)))
     }
 
-    /// Take the head command. One per [`Self::peek`], for callers that decide
+    /// Take the head command. One per [`Self::peek_is_start`], for callers that decide
     /// whether to take it at all.
     pub fn pop(&self) -> Option<Cmd> {
         self.ring.pop()

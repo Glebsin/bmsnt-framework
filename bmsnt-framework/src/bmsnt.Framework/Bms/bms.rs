@@ -13,9 +13,9 @@
 //! `AbstractAudioDriver.play0` stops the previous voice of that wav and restarts
 //! it from the beginning. That restart is why beatoraja stores a tail naming the
 //! head's own wav as `-2`, which its driver treats as silence, and why BMZ's
-//! importer gives such a tail no sound at all: `NoteKind::is_scheduled_keysound`
-//! admits both `LongStart` and `LongEnd`, but the pair only carries a sound on
-//! the end that names its own wav. [`HeldNote::end_sound`] holds that decision —
+//! importer gives such a tail no sound at all. Both ends of a pair are
+//! scheduled as keysounds, but the pair only carries a sound on the end that
+//! names its own wav. [`HeldNote::end_sound`] holds that decision —
 //! `None` when both ends name the same wav, `Some(id)` when the tail names its
 //! own wav and earns a second `Cmd::Start`, and the schedule skips an end whose
 //! `#WAVxx` resolves to no PCM.
@@ -56,7 +56,7 @@
 //! `TimeLine.getMilliTime()` and `start_ms * rate / 1000`, which moves every
 //! note up to 1 ms (45 frames at 44.1 kHz) earlier than the same chart plays
 //! live. A byte-exact comparison against that renderer therefore needs its own
-//! millisecond grid, which `bmsnt_audio_probe`'s `BMSNT_LR2_TIMES` path
+//! millisecond grid, which the `--audio-probe` path's `BMSNT_LR2_TIMES`
 //! provides; the engine never uses it.
 //!
 //! Documented differences, none of them silent:

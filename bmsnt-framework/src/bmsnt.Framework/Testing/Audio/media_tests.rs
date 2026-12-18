@@ -56,14 +56,17 @@ mod decode {
         std::fs::remove_file(&path).ok();
     }
 
-    /// Assets shipped with the crate: a 0.25 s 440 Hz mono tone in each
-    /// container. `assets/Test/` is small (~20 KB total) and lets the decoder be
-    /// tested on compressed formats without needing an external fixture.
-    fn asset(name: &str) -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets")
-            .join("test")
-            .join(name)
+    /// Compressed-format fixtures are **not** shipped with the crate: the repo
+    /// carries no audio files at all. The five tests that need real containers
+    /// are `#[ignore]`d and read `BMSNT_FIXTURES`, a directory holding
+    /// `tone.ogg`, `tone22.ogg`, `tone.mp3` and `tone.flac` (0.25 s of 440 Hz
+    /// mono, 44.1 kHz / 22.05 kHz). Everything else here is generated into
+    /// `std::env::temp_dir()` and removed.
+    fn fixture(name: &str) -> std::path::PathBuf {
+        let dir = std::env::var("BMSNT_FIXTURES").expect(
+            "set BMSNT_FIXTURES=<dir> with tone.ogg, tone22.ogg, tone.mp3 and tone.flac              - these tests need real containers and the repository ships none",
+        );
+        std::path::Path::new(&dir).join(name)
     }
 
     /// Fundamental of the decoded signal, from zero crossings of the left
@@ -117,24 +120,27 @@ mod decode {
     }
 
     #[test]
+    #[ignore = "needs BMSNT_FIXTURES=<dir with tone.ogg/tone22.ogg/tone.mp3/tone.flac> — a WINDOWS path, e.g. C:/music/fixtures"]
     fn decodes_ogg_vorbis() {
-        let pcm = decode_file(&asset("tone.ogg")).expect("decode ogg");
+        let pcm = decode_file(&fixture("tone.ogg")).expect("decode ogg");
         // 0.25 s at 44.1 kHz
         assert_tone(&pcm, 11_025, 256);
         assert_440_hz(&pcm);
     }
 
     #[test]
+    #[ignore = "needs BMSNT_FIXTURES=<dir with tone.ogg/tone22.ogg/tone.mp3/tone.flac> — a WINDOWS path, e.g. C:/music/fixtures"]
     fn decodes_mp3() {
-        let pcm = decode_file(&asset("tone.mp3")).expect("decode mp3");
+        let pcm = decode_file(&fixture("tone.mp3")).expect("decode mp3");
         // the encoder's delay/padding shifts the frame count by a few hundred
         assert_tone(&pcm, 11_025, 2_000);
         assert_440_hz(&pcm);
     }
 
     #[test]
+    #[ignore = "needs BMSNT_FIXTURES=<dir with tone.ogg/tone22.ogg/tone.mp3/tone.flac> — a WINDOWS path, e.g. C:/music/fixtures"]
     fn decodes_flac() {
-        let pcm = decode_file(&asset("tone.flac")).expect("decode flac");
+        let pcm = decode_file(&fixture("tone.flac")).expect("decode flac");
         assert_tone(&pcm, 11_025, 16);
         assert_440_hz(&pcm);
     }
@@ -143,15 +149,16 @@ mod decode {
     /// The reader reports a reset between them; treating that as end-of-file is
     /// what silently truncated files used to do.
     #[test]
+    #[ignore = "needs BMSNT_FIXTURES=<dir with tone.ogg/tone22.ogg/tone.mp3/tone.flac> — a WINDOWS path, e.g. C:/music/fixtures"]
     fn a_chained_ogg_stream_is_decoded_completely() {
         let dir = temp_dir("chain");
         let path = dir.join("chained.ogg");
-        let one = std::fs::read(asset("tone.ogg")).expect("read asset");
+        let one = std::fs::read(fixture("tone.ogg")).expect("read asset");
         let mut both = one.clone();
         both.extend_from_slice(&one);
         std::fs::write(&path, &both).expect("write chained");
 
-        let single = decode_file(&asset("tone.ogg")).expect("decode single");
+        let single = decode_file(&fixture("tone.ogg")).expect("decode single");
         let pcm = decode_file(&path).expect("decode chained");
 
         assert!(
@@ -171,12 +178,15 @@ mod decode {
     /// concatenated into one buffer: reporting it must be an explicit error,
     /// not audio that plays at the wrong pitch.
     #[test]
+    #[ignore = "needs BMSNT_FIXTURES=<dir with tone.ogg/tone22.ogg/tone.mp3/tone.flac> — a WINDOWS path, e.g. C:/music/fixtures"]
     fn a_chained_stream_with_a_new_sample_rate_is_rejected() {
         let dir = temp_dir("chain_rate");
         let path = dir.join("mixed.ogg");
 
-        let mut bytes = std::fs::read(asset("tone.ogg")).expect("read 44.1 kHz asset");
-        bytes.extend_from_slice(&std::fs::read(asset("tone22.ogg")).expect("read 22.05 kHz asset"));
+        let mut bytes = std::fs::read(fixture("tone.ogg")).expect("read 44.1 kHz asset");
+        bytes.extend_from_slice(
+            &std::fs::read(fixture("tone22.ogg")).expect("read 22.05 kHz asset"),
+        );
         std::fs::write(&path, &bytes).expect("write mixed chain");
 
         let err = decode_file(&path).expect_err("a rate change must be refused");

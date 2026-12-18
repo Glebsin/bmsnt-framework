@@ -6,8 +6,9 @@
 //! loop is six frames of budget. Anything that can happen "after the fence, but
 //! not in the frame" goes here.
 //!
-//! This is a dev-stand facility: the game owns its own threading when it gets
-//! one. It is not part of the engine.
+//! Engine infrastructure, not stand-specific: the test browser is its first
+//! user (PNG encoding, log writing), and the game's own off-frame work belongs
+//! here too unless it needs its own thread.
 
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};

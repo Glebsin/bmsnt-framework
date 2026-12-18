@@ -26,7 +26,8 @@ pub mod statistics;
 /// Off-frame work: one worker, a bounded queue, a synchronous fallback.
 #[path = "Jobs/scheduler.rs"]
 pub mod jobs;
-/// The test stand: [`Scene`], [`UiLayer`], [`LayoutConfig`], the frame loop
+/// The test stand: [`Scene`](test_browser::Scene), [`UiLayer`](test_browser::UiLayer),
+/// [`LayoutConfig`](test_browser::LayoutConfig), the frame loop
 /// ([`GameHost`](test_browser::GameHost)), the browser's UI and its scenes.
 #[cfg(feature = "dev")]
 #[path = "Testbrowser/contract.rs"]

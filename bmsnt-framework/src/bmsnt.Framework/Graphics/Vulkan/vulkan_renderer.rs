@@ -62,22 +62,23 @@ pub struct Renderer {
     gpu: Option<super::gpu_timing::GpuTiming>,
 }
 
-/// Unmap only real mappings: unlike the `vkDestroy*`/`vkFree*` commands,
-/// `vkUnmapMemory` does NOT accept `VK_NULL_HANDLE` (VUID-vkUnmapMemory-memory-parameter)
-/// — the driver dereferences it. Inert ("empty") structures hold null handles.
 /// One image's revision of the picture and whether its command buffer is stale.
 ///
-/// **Not wired into the frame loop on purpose.** An A/B (`tools/ab_sync.sh`,
-/// same harness, binaries interleaved) measured +14.8% `present_avg` in the
-/// audio scene and `over_other` 3 against 2: the animated scene bumps the
-/// content revision every frame, and syncing on a revision change uploads the
-/// regions and re-records the command buffer even when only the animation clock
-/// moved. Wire it back only together with the rule *upload on a data change, not
-/// on a clock tick*, and re-run the A/B before believing it.
+/// This **is** the frame path's mechanism: the host marks an image dirty when
+/// its revision falls behind, and `is_dirty` decides record-or-reuse.
 ///
-/// Both live in one type because they must move together: a dirty CB whose
-/// vertex data was never uploaded draws garbage, and that is what a pair of
-/// independent fields allowed.
+/// The combined [`Renderer::sync`] helper (revision in, "re-record" out) is the
+/// part that is not used, on purpose: an A/B (`tools/ab_sync.sh`, same harness,
+/// binaries interleaved) measured +14.8% `present_avg` in the audio scene and
+/// `over_other` 3 against 2, because an animated scene bumps the content
+/// revision every frame and syncing on a revision change re-uploads and
+/// re-records even when only the animation clock moved. Use it only together
+/// with the rule *upload on a data change, not on a clock tick*, and re-run the
+/// A/B before believing it.
+///
+/// Revision and dirty flag live in one type because they must move together: a
+/// dirty CB whose vertex data was never uploaded draws garbage, and a pair of
+/// independent fields allowed exactly that.
 ///
 /// An image starts at `NEVER`, never at revision 0: "no revision at all" is a
 /// state of its own, and starting at a number the caller may also use would let
@@ -137,6 +138,10 @@ impl Default for ImageState {
     }
 }
 
+/// Unmap only real mappings: unlike the `vkDestroy*`/`vkFree*` commands,
+/// `vkUnmapMemory` does NOT accept `VK_NULL_HANDLE`
+/// (VUID-vkUnmapMemory-memory-parameter) — the driver dereferences it. Inert
+/// ("empty") structures hold null handles.
 pub(crate) unsafe fn unmap_if_present(device: &ash::Device, mem: vk::DeviceMemory) {
     if mem != vk::DeviceMemory::null() {
         device.unmap_memory(mem);

@@ -1,5 +1,8 @@
-//! Test browser: thin shell, the loop lives in the library (`dev::GameHost`).
+//! Test browser entry point: a thin shell around `test_browser::GameHost`,
+//! which owns the window and the frame loop. `--audio-probe` runs the audio
+//! measurements instead and never creates a window or a Vulkan object.
 #![cfg_attr(not(feature = "hotpath"), windows_subsystem = "windows")]
+#![deny(rustdoc::broken_intra_doc_links)]
 
 #[cfg(test)]
 mod alloc_counter;
@@ -7,7 +10,9 @@ mod alloc_counter;
 mod scenes;
 
 use anyhow::Result;
-use bmsnt_framework::test_browser::{BrowserUi, GameHost, RendererTarget, Scene, UiLayer};
+use bmsnt_framework::test_browser::{
+    BrowserUi, GameHost, InitialSelection, RendererTarget, Scene, UiLayer,
+};
 
 #[hotpath::main]
 fn main() -> Result<()> {
@@ -29,10 +34,10 @@ fn main() -> Result<()> {
         bmsnt_framework::elog!("PANIC: {info}");
         bmsnt_framework::logging::flush_log();
     }));
-    // 1 ms timer resolution: without it every timed wait (the audio stream's
-    // WaitForSingleObject, the acquire deadline) rounds up to the 15.6 ms
-    // system tick, and the loop drops a whole quantum. For a rhythm game this
-    // is not cosmetic — it is the audio thread's wait granularity.
+    // 1 ms timer resolution: it is the granularity every timed wait inherits
+    // (the audio stream's WaitForSingleObject, the acquire deadline). Kept for
+    // that reason — see the `timer_resolution` doc below for why it is not sold
+    // as a stutter fix.
     timer_resolution::raise();
     // The frame loop gets a large stack: an exe's main thread only gets 1 MB and
     // the render path's frame locals are deep.
@@ -57,11 +62,13 @@ fn main() -> Result<()> {
 
 /// 1 ms system timer resolution for the process lifetime.
 ///
-/// Without it every timed wait rounds up to the 15.6 ms system tick: the audio
-/// stream's `WaitForSingleObject(_, 200)` and the swapchain acquire deadline
-/// both stop granular, and the frame loop drops a whole quantum at a time
-/// (measured as rare 16.2-16.4 ms intervals in the scene modes and none in the
-/// idle mode). `winmm` is linked for exactly these two calls.
+/// Without it every timed wait rounds up to the 15.6 ms system tick, which is
+/// the granularity the audio stream's `WaitForSingleObject(_, 200)` and the
+/// swapchain acquire deadline inherit. A `tools/ab_timer.sh` A/B (binary with
+/// and without the call, interleaved) did NOT confirm that it removes the rare
+/// 16 ms frame intervals — its idle control drifted more than the effect — so it
+/// is kept for the audio-latency reason and not as a stutter fix. `winmm` is
+/// linked for exactly these two calls.
 mod timer_resolution {
     #[link(name = "winmm")]
     extern "system" {
@@ -94,11 +101,18 @@ unsafe fn run() -> Result<()> {
         items,
         actions,
     ));
+    let initial = InitialSelection {
+        scene: std::env::var("BMSNT_TEST")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok()),
+        running: std::env::var("BMSNT_TEST").is_ok(),
+    };
     let result = GameHost::new(
         RendererTarget::from_env(),
         bmsnt_framework::test_browser::ui::palette::layout_config(),
         scenes,
         ui,
+        initial,
     )?
     .run();
     bmsnt_framework::elog!("exit: run complete");

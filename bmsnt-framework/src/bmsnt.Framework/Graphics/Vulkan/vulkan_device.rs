@@ -51,7 +51,13 @@ fn monitor_of_window(hwnd: *mut c_void) -> *mut c_void {
 }
 
 pub struct GfxContext {
-    /// keeps the Vulkan loader alive; must not be dropped early
+    /// The Vulkan loader. Fields drop in declaration order, so this one drops
+    /// FIRST — the opposite of what "must outlive the instance" suggests. The
+    /// invariant holds only because teardown is explicit (`confirm_idle`,
+    /// `destroy_retained`, destroy the device and the instance) and
+    /// `GfxContext` deliberately has no `Drop`: adding one would call Vulkan
+    /// through an already-dropped loader, the same class of bug as the dangling
+    /// swapchain `DeviceFn` table.
     #[allow(dead_code)]
     entry: Entry,
     instance: Instance,
@@ -104,8 +110,11 @@ impl GfxContext {
         // Khronos validation layer + debug utils; violations are logged via
         // elog. Layer settings (syncval / best practices / GPU-AV) come from
         // VK_LAYER_* env vars: VK_LAYER_VALIDATE_SYNC,
-        // VK_LAYER_VALIDATE_BEST_PRACTICES, VK_LAYER_GPUAV_ENABLE —
-        // see vvl/README-validation.md.
+        // VK_LAYER_VALIDATE_BEST_PRACTICES, VK_LAYER_GPUAV_ENABLE. The layer
+        // must be installed system-wide (the Vulkan SDK installer does it): a
+        // DLL dropped next to the exe is not loaded by the loader's search
+        // rules, and forcing VK_INSTANCE_LAYERS with it crashes before the
+        // layer can report anything.
         let validate = ["VALIDATE", "BMSNT_VALIDATE"].iter().any(|k| {
             std::env::var(k).map(|v| {
                 let v = v.trim().to_ascii_lowercase();
@@ -128,16 +137,15 @@ impl GfxContext {
         // VK_EXT_full_screen_exclusive lets the app release and re-acquire the
         // exclusive mode around a focus change instead of rebuilding the
         // swapchain (8 ms on this driver, and the whole display mode with it)
-        // VK_EXT_full_screen_exclusive is a DEVICE extension, but
-        // VkSurfaceFullScreenExclusiveWin32InfoEXT travels in the pNext chain of
-        // vkCreateWin32SurfaceKHR, an INSTANCE call whose chain is validated
-        // against instance extensions — so it is enabled here too.
+        // VK_EXT_full_screen_exclusive is a DEVICE extension, enabled further
+        // down with the other device extensions. It is also requested on the
+        // INSTANCE, because VkSurfaceFullScreenExclusiveWin32InfoEXT travels in
+        // the pNext chain of vkCreateWin32SurfaceKHR, and that chain is
+        // validated against instance extensions. This loader refuses it there
+        // (ERROR_EXTENSION_NOT_PRESENT, logged) and the instance is retried
+        // without it — so probing the extension among instance extensions is
+        // not how its availability is decided.
         inst_exts.push(c"VK_EXT_full_screen_exclusive".as_ptr());
-        // VK_EXT_full_screen_exclusive is a DEVICE extension (the struct goes
-        // into the surface and swapchain info, but the extension itself is
-        // enabled on the device). Probing it among the instance extensions is
-        // always false — that mistake cost a day of "the driver has no such
-        // thing" when it does.
         let loader_version = entry
             .try_enumerate_instance_version()
             .ok()

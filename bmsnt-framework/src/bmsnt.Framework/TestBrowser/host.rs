@@ -1,9 +1,17 @@
-//! TestApp game host: owns the window, the gfx stack
-//! and the frame loop (input -> update -> draw -> present). Tests live in
-//! `screens`, immediate-mode UI in `ui`, palette/layout in `theme`.
+//! The test stand's host: owns the window, the Vulkan stack and the frame loop
+//! (input -> update -> draw -> present). Scenes arrive as `Vec<Box<dyn Scene>>`
+//! the UI as a `Box<dyn UiLayer>`, the target as a [`RendererTarget`] and the
+//! opening selection as an [`InitialSelection`], so nothing here names a type
+//! of the application; the browser's own panels, layout and palette live in
+//! `Ui/`.
 //!
-//! Exclusive fullscreen. Top bar, collapsible test list, actions panel and a
-//! 16:9 game view where the running test scene renders (scissored).
+//! The environment keys it does read are the stand's own measurement triggers:
+//! `BMSNT_NOSPRITES`, `BMSNT_SEEK_AT`, `BMSNT_SHOT_SECS`, `BMSNT_FLIP_AT` and
+//! `BLACK_SCREEN_SECS`. It never reads a key that selects application content:
+//! that decision arrives as `InitialSelection`.
+//!
+//! Exclusive fullscreen only. Top bar, collapsible test list, actions panel and
+//! a 16:9 game view where the running scene renders (scissored).
 
 use anyhow::{anyhow, Context, Result};
 use std::time::Instant;
@@ -22,7 +30,7 @@ use crate::text::MAX_VERTS;
 
 use crate::graphics::primitives::Rect;
 use crate::test_browser::{
-    Hover, LayoutConfig, RendererTarget, Scene, Scheduler, UiBuffers, UiLayer,
+    Hover, InitialSelection, LayoutConfig, RendererTarget, Scene, Scheduler, UiBuffers, UiLayer,
 };
 
 const STATS_WINDOW_MS: u64 = 250;
@@ -144,7 +152,7 @@ pub struct GameHost {
     /// last state persisted to disk: (active scene, running); written on
     /// every change, not only at exit, so a hard kill also keeps it
     last_saved: Option<(usize, bool)>,
-    /// last scene change signature (see TestCase::sig); redraws are skipped
+    /// last scene change signature (see Scene::sig); redraws are skipped
     /// while it stays equal
     last_scene_sig: Option<Option<u64>>,
     /// `BMSNT_OFFSCREEN=1`: render into one acquired image and never present.
@@ -182,6 +190,7 @@ impl GameHost {
         layout: LayoutConfig,
         mut scenes: Vec<Box<dyn Scene>>,
         mut ui: Box<dyn UiLayer>,
+        initial: InitialSelection,
     ) -> Result<Self> {
         let window = Window::new("bmsnt-test-browser", 1920, 1080)?;
         let ctx = GfxContext::new(window.hwnd())?;
@@ -216,10 +225,8 @@ impl GameHost {
 
         // the selection comes from the environment or from the last clean
         // exit; the host only reports it to the UI and activates the scene
-        let mut selected = std::env::var("BMSNT_TEST")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok());
-        let mut playing = std::env::var("BMSNT_TEST").is_ok();
+        let mut selected = initial.scene;
+        let mut playing = initial.running;
         if selected.is_none() {
             if let Ok(s) = std::fs::read_to_string(state_path()) {
                 // format: "<scene index> <running: 0|1>"
@@ -392,13 +399,13 @@ impl GameHost {
             if !frame_try!(self.poll_input()) {
                 break;
             }
-            // TEMP: seek like a bar click at N seconds
+            // diagnostic: seek the active scene once at N seconds (BMSNT_SEEK_AT)
             if let Some(at) = seek_at {
                 if !seeked_once && crate::platform::ticks_ms() - start_ticks >= at * 1000 {
                     seeked_once = true;
                     if let Some(i) = self.selected {
                         self.screens[i].seek_for_test();
-                        crate::elog!("TEMP: seek fired at t={at}s");
+                        crate::elog!("seek: fired at t={at}s");
                     }
                 }
             }

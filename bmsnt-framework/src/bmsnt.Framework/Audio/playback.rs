@@ -11,7 +11,7 @@
 //! They are both device frames but *not* the same clock, so they are never added
 //! to each other: the transport keeps `chart_origin`, the *played* frame where
 //! chart time is 0, and every target is computed from one coherent
-//! [`Stats::snapshot`] pair:
+//! [`Stats::snapshot`](crate::audio::stream::Stats::snapshot) pair:
 //!
 //! ```text
 //! X(chart_frame) = head + (chart_origin + chart_frame - played)
@@ -119,7 +119,8 @@ pub struct Due {
     pub at_frame: u64,
     /// the event's frame is already behind the write head
     pub late: bool,
-    /// source frame to begin at inside the sample (see [`StartCmd::from_frame`])
+    /// source frame to begin at inside the sample (the start command's
+    /// `from_frame` field)
     pub from_frame: u64,
     /// device frame the voice must be cut at, for a long note's tail
     pub until_frame: Option<u64>,

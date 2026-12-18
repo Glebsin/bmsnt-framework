@@ -33,7 +33,7 @@ pub struct FrameStats {
     /// tell "the driver burns a core" from "the thread waits on the flip queue"
     pub t_present_cpu: u128,
     pub t_events: u128,
-    /// ui::draw (text + panels geometry)
+    /// `Ui::draw` (text + panels geometry)
     pub t_ui: u128,
     /// test scene draw
     pub t_scene: u128,
@@ -83,8 +83,11 @@ pub struct FrameStats {
 
     /// over-budget frames whose time went into the gaps outside every stage
     pub over_gap: u32,
-    /// every over-budget frame by the stage that dominated it, indexed like
-    /// `StageIndex`: a violation always has a name, never "other"
+    /// over-budget frames by the stage that dominated one, indexed like
+    /// `StageIndex`. This is the *dominant* stage of a frame; a frame whose
+    /// interval is spread across stages without any of them dominating lands in
+    /// [`over_other`](Self::over_other) instead, so the two are counted
+    /// separately on purpose.
     pub over_by_stage: [u32; 8],
     /// intervals longer than one 240 Hz frame (4167 us) / longer than 1 ms
     pub over_1000: u32,
@@ -96,6 +99,8 @@ pub struct FrameStats {
     pub over_present: u32,
     /// the frame waited on the image fence: the GPU had not finished
     pub over_wait: u32,
+    /// over budget, but present, fence wait and gap together did not reach
+    /// half the interval: the time is spread over our own stages
     pub over_other: u32,
     /// the last frame's present and fence-wait calls, to classify the interval
     /// they are part of

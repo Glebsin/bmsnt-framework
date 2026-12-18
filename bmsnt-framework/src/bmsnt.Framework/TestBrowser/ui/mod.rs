@@ -1,10 +1,11 @@
-//! The browser's panels (the `osu.Framework.Testing.Drawables` analog): the
+//! The test browser's UI (the `osu.Framework.Testing.Drawables` analog): the
 //! top bar, the sidebar, the actions panel and their text, drawn by the sprite
-//! batcher in design space. Immediate-mode: hit-test rects are derived from the
-//! same layout the draw pass uses, so the two can never disagree.
+//! batcher in design space. Immediate mode: hit-test rects come from the same
+//! layout the draw pass uses, so the two can never disagree.
 //!
-//! Named `panels`, not `chrome`: the panels are what this draws, and nothing
-//! here has anything to do with a browser engine.
+//! `BrowserUi` here is the stand's implementation of
+//! [`UiLayer`](crate::test_browser::UiLayer); the host only ever sees that
+//! trait.
 
 mod layout;
 pub mod palette;

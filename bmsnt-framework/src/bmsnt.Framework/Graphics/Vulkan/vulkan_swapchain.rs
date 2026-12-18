@@ -146,11 +146,14 @@ impl Swapchain {
             return Err(anyhow!("drawable extent is 0x0 (window minimized?)"));
         }
 
-        // DEFAULT, not APPLICATION_CONTROLLED: the latter needs a surface created
-        // with VkSurfaceFullScreenExclusiveWin32InfoEXT, and chaining that
-        // structure into vkCreateWin32SurfaceKHR faults on this driver (see
-        // vulkan_device.rs). Without it create fails with
-        // ERROR_INITIALIZATION_FAILED, which is exactly what we measured.
+        // DEFAULT, not APPLICATION_CONTROLLED. Measured on NVIDIA 1.4.321:
+        // APPLICATION_CONTROLLED needs a surface created with
+        // VkSurfaceFullScreenExclusiveWin32InfoEXT, this loader refuses that
+        // extension on the instance, chaining the structure anyway faults
+        // inside vkCreateWin32SurfaceKHR, and creating the swapchain without it
+        // fails with ERROR_INITIALIZATION_FAILED. Flip `use_fse` to true only
+        // together with a working surface chain, then re-measure
+        // `BMSNT_FLIP_AT`: a focus change should stop rebuilding the swapchain.
         let use_fse = false;
         let fse_info = vk::SurfaceFullScreenExclusiveInfoEXT {
             full_screen_exclusive: vk::FullScreenExclusiveEXT::APPLICATION_CONTROLLED,
@@ -342,11 +345,6 @@ impl Swapchain {
             .as_ref()
             .expect("swapchain loader used after destroy")
             .fp()
-    }
-
-    #[allow(dead_code)]
-    pub fn handle(&self) -> vk::SwapchainKHR {
-        self.handle
     }
 
     /// Inert value: holds no Vulkan resource, so `destroy()` on it does nothing.

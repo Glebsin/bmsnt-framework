@@ -10,7 +10,8 @@ pub mod sdl {
 use super::states::{InputState, MOUSE_BUTTONS, PAD_BUTTONS, SCANCODE_COUNT};
 use sdl3_sys::everything::*;
 
-/// Stable action id: index into [`ActionBindings::actions`].
+/// Stable action id: an index into the bindings table the input core owns.
+/// It stays valid while the same action names are mapped in the same order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ActionId(pub usize);
 

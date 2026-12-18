@@ -1,4 +1,5 @@
-//! Sample decoding: any file symphonia understands becomes an [`Arc<Pcm>`] with
+//! Sample decoding: any file symphonia understands becomes an
+//! [`Arc`](std::sync::Arc) of [`Pcm`] with
 //! interleaved `f32` samples.
 //!
 //! Decoding happens on the game thread when a chart loads, never inside the

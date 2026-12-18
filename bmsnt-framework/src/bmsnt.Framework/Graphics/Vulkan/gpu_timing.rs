@@ -154,7 +154,7 @@ pub fn gpu_stats_snapshot() -> [u64; 4] {
 
 pub struct GpuTiming {
     gpu_ctx: tracy_client::GpuContext,
-    #[allow(dead_code)]
+    /// timestamp period of the queue family, read when a snapshot is built
     period: f32,
     /// device resources per swapchain image
     timers: Vec<GpuTimer>,

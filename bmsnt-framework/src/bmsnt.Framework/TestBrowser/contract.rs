@@ -1,7 +1,8 @@
-//! Contract of the dev test stand.
+//! Contract of the test stand.
 //!
-//! Nothing here is part of the engine: the game does not implement [`Scene`] and
-//! does not draw through [`UiLayer`]. These are the two seams the test browser
+//! Nothing here is part of the engine: the game does not implement
+//! [`Scene`](crate::test_browser::Scene) and does not draw through
+//! [`UiLayer`](crate::test_browser::UiLayer). These are the two seams the test browser
 //! needs so that `GameHost` can run *any* set of scenes with *any* UI, which is
 //! what keeps the library free of application names.
 
@@ -11,6 +12,19 @@ pub mod host;
 #[path = "Ui/mod.rs"]
 pub mod ui;
 pub use crate::jobs::{Job, Scheduler};
+
+/// What the application wants open before the host reads the saved state.
+///
+/// The application owns its own switches (`BMSNT_TEST` picks a scene there) and
+/// hands the decision over as a value, exactly like [`RendererTarget`]: the host
+/// never looks at an application environment key.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InitialSelection {
+    /// scene to open; `None` restores the one from the last clean exit
+    pub scene: Option<usize>,
+    /// start that scene immediately instead of leaving it idle
+    pub running: bool,
+}
 pub use host::GameHost;
 pub use ui::BrowserUi;
 
@@ -19,7 +33,7 @@ use crate::graphics::sprites::SpriteBatcher;
 use crate::input::InputCore;
 use crate::text::Vertex;
 
-/// One scene of the dev stand: a test case the host can run, skip and redraw.
+/// One scene of the stand: a test case the host can run, skip and redraw.
 pub trait Scene {
     fn name(&self) -> &'static str;
 
@@ -41,7 +55,9 @@ pub trait Scene {
         false
     }
 
-    /// TEMP: let the harness click the bar.
+    /// Harness hook: called once when `BMSNT_SEEK_AT` fires. An audio scene
+    /// jumps here the way a click on the seek bar would, so a run can measure
+    /// the state after a jump instead of waiting for the chart to reach it.
     fn seek_for_test(&mut self) {}
 
     /// Called every loop pass while the scene is active, including passes that
@@ -156,7 +172,6 @@ impl Default for LayoutConfig {
 /// the value over; the host never looks at env flags to learn its target.
 ///
 /// Consumer: `GameHost::new`.
-#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RendererTarget {
     Swapchain,
@@ -165,6 +180,11 @@ pub enum RendererTarget {
 
 impl RendererTarget {
     /// `BMSNT_OFFSCREEN=1` selects the offline target.
+    ///
+    /// The measurement mode is `BMSNT_HEADLESS=1` **with** `BMSNT_OFFSCREEN=1`:
+    /// no window, no present, no display-mode switch. `BMSNT_HEADLESS` alone is
+    /// only a smoke mode — the hidden window still presents through DWM at about
+    /// 1 ms per present, so it measures the flip path, not the loop.
     pub fn from_env() -> Self {
         if std::env::var("BMSNT_OFFSCREEN").is_ok() {
             Self::Offscreen
@@ -174,7 +194,7 @@ impl RendererTarget {
     }
 }
 
-/// One display row of the dev stand's sidebar: a folder group header or a
+/// One display row of the stand's sidebar: a folder group header or a
 /// scene row.
 pub struct ListRow {
     pub rect: Rect,
